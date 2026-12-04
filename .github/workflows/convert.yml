@@ -40,10 +40,12 @@ jobs:
       - name: Determine model from tag or input
         id: model
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          MODEL_INPUT: ${{ github.event.inputs.model }}
           PUBLISH_INPUT: ${{ github.event.inputs.publish }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            MODEL="${{ github.event.inputs.model }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            MODEL="$MODEL_INPUT"
             # Dispatch is artifact-only unless the caller opts in explicitly.
             if [ "$PUBLISH_INPUT" = "true" ]; then
               PUBLISH=true
@@ -134,7 +136,9 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Export spectral-core model
-        run: python scripts/export_spectral_core.py --model ${{ needs.detect-model.outputs.model }}
+        env:
+          MODEL: ${{ needs.detect-model.outputs.model }}
+        run: python scripts/export_spectral_core.py --model "$MODEL"
 
       - name: Record model size
         id: convert
@@ -145,9 +149,11 @@ jobs:
         shell: bash
       - name: Validate spectral contract (torch reference)
         id: validate-spectral
+        env:
+          MODEL: ${{ needs.detect-model.outputs.model }}
         run: |
           python scripts/validate_spectral_contract.py "models/$ARTIFACT" \
-            --torch-reference --model ${{ needs.detect-model.outputs.model }} 2>&1 | tee validate.log
+            --torch-reference --model "$MODEL" 2>&1 | tee validate.log
           MSE=$(grep 'composed:' validate.log | head -1 | awk '{print $3}')
           echo "mse=$MSE" >> "$GITHUB_OUTPUT"
 
@@ -166,10 +172,11 @@ jobs:
           cat "$ARTIFACT.sha256"
 
       - name: Compose release notes
+        env:
+          MODEL: ${{ needs.detect-model.outputs.model }}
+          MSE: ${{ steps.validate-spectral.outputs.mse }}
+          SIZE: ${{ steps.convert.outputs.size_mb }}
         run: |
-          MODEL="${{ needs.detect-model.outputs.model }}"
-          MSE="${{ steps.validate-spectral.outputs.mse }}"
-          SIZE="${{ steps.convert.outputs.size_mb }}"
           cat > release-body.md <<EOF
           ## $MODEL spectral-core ONNX model
 
@@ -301,9 +308,10 @@ jobs:
           cat "$ARTIFACT.sha256"
 
       - name: Compose release notes
+        env:
+          MSE: ${{ steps.validate-spectral.outputs.mse }}
+          SIZE: ${{ steps.convert.outputs.size_mb }}
         run: |
-          MSE="${{ steps.validate-spectral.outputs.mse }}"
-          SIZE="${{ steps.convert.outputs.size_mb }}"
           cat > release-body.md <<EOF
           ## htdemucs_ft spectral-core ONNX model
 

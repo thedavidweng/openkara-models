@@ -1,0 +1,58 @@
+[tools]
+python = "3.11.18"
+uv = "0.13.10"
+hk = "2.11.0"
+"aqua:jdx/jactionlint" = "2.6.0"
+zizmor = "1.31.1"
+
+[hooks]
+postinstall = "hk install --mise"
+
+[tasks.validate]
+run = """
+uv run --python 3.11 --with jsonschema python -c '
+import glob, subprocess, sys
+subprocess.check_call([sys.executable, "scripts/validate_catalog.py", "--all-fixtures"])
+for m in sorted(glob.glob("catalog/releases/*.json")):
+    subprocess.check_call([sys.executable, "scripts/validate_catalog.py", m])
+for c in sorted(glob.glob("catalog/channels/*.json")):
+    subprocess.check_call([sys.executable, "scripts/validate_catalog.py", "--schema", "channel", c])
+for s in [
+    ["scripts/verify_supply_chain.py", "--all"],
+    ["scripts/validate_model_source_lock.py"],
+    ["scripts/validate_source_lock.py"],
+    ["scripts/repackage_nuget_runtime.py", "--validate-lock"],
+    ["scripts/plugin_package.py", "--validate-lock"],
+    ["-m", "compileall", "-q", "scripts"],
+]:
+    subprocess.check_call([sys.executable, *s])
+'
+"""
+
+[tasks.test]
+run = """
+uv run --python 3.11 --with pytest --with jsonschema --with numpy python -m pytest \
+  tests/test_catalog_validation.py tests/test_catalog_v2.py tests/test_dep_candidate.py \
+  tests/test_source_lock.py tests/test_classify_codeql.py -q
+"""
+
+[tasks.lint-workflows]
+run = """
+jactionlint --profile default .github/workflows/*.yml
+zizmor --no-online-audits .github/workflows
+"""
+
+[tasks.conventions]
+run = '''
+for f in CLAUDE.md GEMINI.md .cursorrules .windsurfrules .clinerules; do
+  if [ -e "$f" ]; then echo "forbidden per-tool agent file: $f (use AGENTS.md)"; exit 1; fi
+done
+if git grep -nE '(/Users|/home)/[a-zA-Z0-9._-]+/' -- . >/dev/null 2>&1; then
+  echo "machine-specific user path detected"
+  git grep -nE '(/Users|/home)/[a-zA-Z0-9._-]+/' -- .
+  exit 1
+fi
+'''
+
+[tasks.gate]
+run = ["mise run validate ::: test ::: lint-workflows ::: conventions"]
