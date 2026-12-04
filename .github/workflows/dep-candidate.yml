@@ -136,7 +136,7 @@ jobs:
   build-runtimes:
     needs: [prepare]
     if: inputs.build_native && inputs.ort_tag != ''
-    uses: ./.github/workflows/ort-build.yml
+    uses: ./.github/workflows/ort-build.yml # zizmor: ignore[self-repository] Required by audit-repos.sh convention.
     with:
       candidate_lock_artifact: candidate-summary
 
@@ -153,6 +153,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: candidate-summary
@@ -223,6 +224,7 @@ jobs:
             git commit -m "deps: candidate update"
           fi
           # Never overwrite an existing candidate branch.
+          gh auth setup-git
           git push origin "$BRANCH_NAME"
           PR_NUMBER=$(gh pr list --head "$BRANCH_NAME" --base main --state open --json number --jq '.[0].number // empty')
           if [ -n "$PR_NUMBER" ]; then

@@ -33,6 +33,9 @@ env/
 .DS_Store
 Thumbs.db
 
+# Scratch
+.scratch/
+
 # Local quality-suite outputs (measurement matrices are archived in issues)
 *-suite.log
 *-quality-report.json

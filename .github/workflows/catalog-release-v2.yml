@@ -17,11 +17,11 @@ concurrency:
 
 jobs:
   official:
-    uses: ./.github/workflows/official-runtime-smoke.yml
+    uses: ./.github/workflows/official-runtime-smoke.yml # zizmor: ignore[self-repository] Required by audit-repos.sh convention.
   differential:
-    uses: ./.github/workflows/quality-gates.yml
+    uses: ./.github/workflows/quality-gates.yml # zizmor: ignore[self-repository] Required by audit-repos.sh convention.
   contract:
-    uses: ./.github/workflows/runtime-contract.yml
+    uses: ./.github/workflows/runtime-contract.yml # zizmor: ignore[self-repository] Required by audit-repos.sh convention.
   publish:
     needs: [official, differential, contract]
     runs-on: ubuntu-latest
