@@ -3,7 +3,8 @@
 Shared checks for OpenKara "standard" ONNX releases vs official ONNX Runtime builds.
 
 Standard release artifacts must load on official ORT CPU for Linux x64, Windows x64,
-macOS x64, and macOS arm64 without custom-built ORT (no reliance on NCHWc layout ops).
+macOS x64, and macOS arm64 without custom-built ORT (no reliance on NCHWc layout ops),
+and must not bake in CPU-only contrib ops that GPU execution providers lack.
 """
 
 from __future__ import annotations
@@ -16,6 +17,18 @@ from pathlib import Path
 import onnx
 
 FORBIDDEN_OP_DOMAINS = frozenset({"com.microsoft.nchwc"})
+
+# Individual ops forbidden in shipped artifacts, as (domain, op_type).
+# com.microsoft:FusedMatMul has CPU (and CUDA) kernels only. The WebGPU EP has
+# none, so every FusedMatMul falls back to CPU with a GPU<->CPU copy on each
+# side, which stalls the GPU inside every transformer layer.
+FORBIDDEN_OPS = frozenset({("com.microsoft", "FusedMatMul")})
+
+# ORT graph transformers that must not run during offline optimization because
+# they emit the ops in FORBIDDEN_OPS. The offline pass runs on the CPU EP only,
+# so ORT treats CPU-only contrib ops as safe; the shipped graph is then loaded
+# with optimization disabled on every EP, including WebGPU.
+DISABLED_OFFLINE_OPTIMIZERS = ("MatMulScaleFusion", "MatmulTransposeFusion")
 
 MODEL_CACHE_KEY_METADATA = "openkara.model_cache_key"
 MODEL_OPTIMIZED_BY_METADATA = "openkara.optimized_by"
@@ -64,11 +77,16 @@ def collect_op_domains(model: onnx.ModelProto) -> dict[str, set[str]]:
 
 
 def forbidden_domain_violations(model: onnx.ModelProto) -> list[tuple[str, set[str]]]:
+    """Return (domain, ops) for every forbidden domain or forbidden op in the graph."""
     domains = collect_op_domains(model)
     out: list[tuple[str, set[str]]] = []
     for d in sorted(domains.keys()):
         if d in FORBIDDEN_OP_DOMAINS:
             out.append((d, domains[d]))
+            continue
+        ops = {op for op in domains[d] if (d, op) in FORBIDDEN_OPS}
+        if ops:
+            out.append((d, ops))
     return out
 
 
@@ -82,7 +100,7 @@ def assert_release_onnx_compatible_with_official_ort(onnx_path: Path) -> None:
     if violations:
         lines = [f"  domain={dom!r} ops={sorted(ops)}" for dom, ops in violations]
         raise RuntimeError(
-            "ONNX release violates OpenKara runtime contract (forbidden operator domains):\n"
+            "ONNX release violates OpenKara runtime contract (forbidden operator domains or ops):\n"
             + "\n".join(lines)
             + f"\nSee docs/runtime-contract.md. File: {onnx_path}"
         )
@@ -92,7 +110,9 @@ def make_contract_compliant_session(onnx_path: Path, optimized_model_filepath=No
     """Create an ORT InferenceSession that satisfies the runtime contract.
 
     Uses ORT_ENABLE_EXTENDED (not ORT_ENABLE_ALL) and CPUExecutionProvider so
-    layout passes that emit com.microsoft.nchwc ops are not applied. This is
+    layout passes that emit com.microsoft.nchwc ops are not applied, and
+    disables DISABLED_OFFLINE_OPTIMIZERS so the CPU-only FusedMatMul is not
+    written into the graph that WebGPU later runs unoptimized. This is
     the single source of truth for contract-compliant session creation — see
     docs/runtime-contract.md.
 
@@ -123,6 +143,7 @@ def make_contract_compliant_session(onnx_path: Path, optimized_model_filepath=No
         str(onnx_path),
         sess_options=so,
         providers=["CPUExecutionProvider"],
+        disabled_optimizers=list(DISABLED_OFFLINE_OPTIMIZERS),
     )
 
 
@@ -149,6 +170,21 @@ def run_self_test() -> None:
     violations = forbidden_domain_violations(model)
     if not violations:
         raise RuntimeError("self-test expected violations for com.microsoft.nchwc Identity")
+
+    a = helper.make_tensor_value_info("a", TensorProto.FLOAT, [2, 2])
+    b = helper.make_tensor_value_info("b", TensorProto.FLOAT, [2, 2])
+    c = helper.make_tensor_value_info("c", TensorProto.FLOAT, [2, 2])
+    fused = helper.make_node("FusedMatMul", ["a", "b"], ["c"], domain="com.microsoft")
+    graph = helper.make_graph([fused], "g", [a, b], [c])
+    model = helper.make_model(
+        graph,
+        opset_imports=[
+            helper.make_opsetid("", 17),
+            helper.make_opsetid("com.microsoft", 1),
+        ],
+    )
+    if not forbidden_domain_violations(model):
+        raise RuntimeError("self-test expected violations for com.microsoft FusedMatMul")
 
 
 def main() -> int:
