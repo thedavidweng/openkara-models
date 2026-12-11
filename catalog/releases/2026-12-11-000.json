@@ -4,25 +4,25 @@
     "models": [
       {
         "arch": null,
-        "archive_digest": "b33b9386ffc539f60ca8d70eecb439b8509ab09e31e70cee09d00e24d3ba6ed6",
-        "artifact_id": "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
+        "archive_digest": "b7f0c5f8d51d7c08cf760a26edc2a128dfee0d1e6ab2f722ea88714dbff2c3d7",
+        "artifact_id": "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
         "byte_size": 209465869,
         "deprecation": {
           "deprecated": false,
           "replacement_artifact_id": null,
           "sunset_generation": null
         },
-        "download_url": "https://github.com/thedavidweng/openkara-models/releases/download/model-spectral-v1.0.1/htdemucs.spectral.onnx",
+        "download_url": "https://github.com/thedavidweng/openkara-models/releases/download/model-spectral-v1.1/htdemucs.spectral.onnx",
         "extracted_file_digests": {
           "htdemucs.spectral.onnx": {
-            "sha256": "b33b9386ffc539f60ca8d70eecb439b8509ab09e31e70cee09d00e24d3ba6ed6",
+            "sha256": "b7f0c5f8d51d7c08cf760a26edc2a128dfee0d1e6ab2f722ea88714dbff2c3d7",
             "size": 209465869
           }
         },
         "filename": "htdemucs.spectral.onnx",
         "kind": "model",
         "model": {
-          "cache_key": "htdemucs-spectral-fp32-model-spectral-v1.0.1",
+          "cache_key": "3ff6ed285df30e63322013ce65be5023d64c0407f3a6db0f26c1202d78dc3366",
           "compatible_runtime_ids": [
             "onnxruntime-1.32.0-aarch64-apple-darwin-98f8aa4d830354f9",
             "onnxruntime-1.32.0-aarch64-unknown-linux-gnu-adc292766ca900b1",
@@ -76,31 +76,31 @@
         "target_triple": null,
         "upstream": {
           "project": "openkara-models",
-          "tag": "model-spectral-v1.0.1"
+          "tag": "model-spectral-v1.1"
         },
         "variant": "htdemucs"
       },
       {
         "arch": null,
-        "archive_digest": "708fb8665860c8063bc90b8f9f3a742b4ba1704ff3bdaa02158c3b0842dd57e8",
-        "artifact_id": "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx",
+        "archive_digest": "b24b8edb994e359ad07dd875bc42c16ca69f66b1f7aeb45f76e4aefaf5d0860f",
+        "artifact_id": "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx",
         "byte_size": 838996320,
         "deprecation": {
           "deprecated": false,
           "replacement_artifact_id": null,
           "sunset_generation": null
         },
-        "download_url": "https://github.com/thedavidweng/openkara-models/releases/download/model-ft-spectral-v1.0.1/htdemucs_ft.spectral.onnx",
+        "download_url": "https://github.com/thedavidweng/openkara-models/releases/download/model-ft-spectral-v1.1/htdemucs_ft.spectral.onnx",
         "extracted_file_digests": {
           "htdemucs_ft.spectral.onnx": {
-            "sha256": "708fb8665860c8063bc90b8f9f3a742b4ba1704ff3bdaa02158c3b0842dd57e8",
+            "sha256": "b24b8edb994e359ad07dd875bc42c16ca69f66b1f7aeb45f76e4aefaf5d0860f",
             "size": 838996320
           }
         },
         "filename": "htdemucs_ft.spectral.onnx",
         "kind": "model",
         "model": {
-          "cache_key": "htdemucs-ft-spectral-fp32-model-ft-spectral-v1.0.1",
+          "cache_key": "109a21f2c1d3a46ba11da56c5de48f20341039b7eb45fab450029d09883c186c",
           "compatible_runtime_ids": [
             "onnxruntime-1.32.0-aarch64-apple-darwin-98f8aa4d830354f9",
             "onnxruntime-1.32.0-aarch64-unknown-linux-gnu-adc292766ca900b1",
@@ -154,7 +154,7 @@
         "target_triple": null,
         "upstream": {
           "project": "openkara-models",
-          "tag": "model-ft-spectral-v1.0.1"
+          "tag": "model-ft-spectral-v1.1"
         },
         "variant": "htdemucs_ft"
       }
@@ -323,8 +323,8 @@
           ],
           "ort_c_api_level": "32",
           "supported_model_artifact_ids": [
-            "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
-            "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx"
+            "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
+            "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx"
           ],
           "version": "v1.32.0"
         },
@@ -397,8 +397,8 @@
           ],
           "ort_c_api_level": "32",
           "supported_model_artifact_ids": [
-            "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
-            "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx"
+            "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
+            "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx"
           ],
           "version": "v1.32.0"
         },
@@ -471,8 +471,8 @@
           ],
           "ort_c_api_level": "32",
           "supported_model_artifact_ids": [
-            "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
-            "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx"
+            "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
+            "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx"
           ],
           "version": "v1.32.0"
         },
@@ -545,8 +545,8 @@
           ],
           "ort_c_api_level": "32",
           "supported_model_artifact_ids": [
-            "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
-            "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx"
+            "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
+            "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx"
           ],
           "version": "v1.32.0"
         },
@@ -615,8 +615,8 @@
           ],
           "ort_c_api_level": "32",
           "supported_model_artifact_ids": [
-            "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
-            "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx"
+            "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
+            "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx"
           ],
           "version": "v1.32.0"
         },
@@ -638,84 +638,84 @@
   "compatibility": [
     {
       "execution_provider": "cpu",
-      "model_artifact_id": "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
+      "model_artifact_id": "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-aarch64-apple-darwin-98f8aa4d830354f9",
       "status": "supported",
       "target_triple": "aarch64-apple-darwin"
     },
     {
       "execution_provider": "coreml",
-      "model_artifact_id": "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
+      "model_artifact_id": "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-aarch64-apple-darwin-98f8aa4d830354f9",
       "status": "supported",
       "target_triple": "aarch64-apple-darwin"
     },
     {
       "execution_provider": "cpu",
-      "model_artifact_id": "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
+      "model_artifact_id": "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-aarch64-unknown-linux-gnu-adc292766ca900b1",
       "status": "supported",
       "target_triple": "aarch64-unknown-linux-gnu"
     },
     {
       "execution_provider": "cpu",
-      "model_artifact_id": "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
+      "model_artifact_id": "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-x86_64-pc-windows-msvc-4e498a8fdc64385d",
       "status": "supported",
       "target_triple": "x86_64-pc-windows-msvc"
     },
     {
       "execution_provider": "cpu",
-      "model_artifact_id": "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
+      "model_artifact_id": "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-x86_64-unknown-linux-gnu-e6fe5517ae83d36e",
       "status": "supported",
       "target_triple": "x86_64-unknown-linux-gnu"
     },
     {
       "execution_provider": "cpu",
-      "model_artifact_id": "htdemucs.spectral.fp32.b33b9386ffc539f6.onnx",
+      "model_artifact_id": "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-x86_64-apple-darwin-a3b2691f53534069",
       "status": "supported",
       "target_triple": "x86_64-apple-darwin"
     },
     {
       "execution_provider": "cpu",
-      "model_artifact_id": "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx",
+      "model_artifact_id": "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-aarch64-apple-darwin-98f8aa4d830354f9",
       "status": "supported",
       "target_triple": "aarch64-apple-darwin"
     },
     {
       "execution_provider": "coreml",
-      "model_artifact_id": "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx",
+      "model_artifact_id": "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-aarch64-apple-darwin-98f8aa4d830354f9",
       "status": "supported",
       "target_triple": "aarch64-apple-darwin"
     },
     {
       "execution_provider": "cpu",
-      "model_artifact_id": "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx",
+      "model_artifact_id": "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-aarch64-unknown-linux-gnu-adc292766ca900b1",
       "status": "supported",
       "target_triple": "aarch64-unknown-linux-gnu"
     },
     {
       "execution_provider": "cpu",
-      "model_artifact_id": "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx",
+      "model_artifact_id": "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-x86_64-pc-windows-msvc-4e498a8fdc64385d",
       "status": "supported",
       "target_triple": "x86_64-pc-windows-msvc"
     },
     {
       "execution_provider": "cpu",
-      "model_artifact_id": "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx",
+      "model_artifact_id": "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-x86_64-unknown-linux-gnu-e6fe5517ae83d36e",
       "status": "supported",
       "target_triple": "x86_64-unknown-linux-gnu"
     },
     {
       "execution_provider": "cpu",
-      "model_artifact_id": "htdemucs_ft.spectral.fp32.708fb8665860c806.onnx",
+      "model_artifact_id": "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx",
       "runtime_artifact_id": "onnxruntime-1.32.0-x86_64-apple-darwin-a3b2691f53534069",
       "status": "supported",
       "target_triple": "x86_64-apple-darwin"
