@@ -39,6 +39,8 @@ Allowed optimizations include:
 
 The conversion script uses **`ORT_ENABLE_EXTENDED`** for offline optimization so layout passes that emit `com.microsoft.nchwc` are not applied when writing the shipped ONNX.
 
+Offline optimization runs on the **CPU EP** only, so ORT considers CPU-only contrib ops safe to emit. OpenKara then loads `optimized_by=onnxruntime` artifacts with graph optimization **disabled** on every EP, including WebGPU, so whatever the offline pass writes is exactly what the GPU runs. The conversion script therefore also disables **`MatMulScaleFusion`** and **`MatmulTransposeFusion`**: they rewrite the attention `Transpose → MatMul → Mul(scale)` pattern into **`com.microsoft:FusedMatMul`**, which has no WebGPU kernel. In the shipped `htdemucs` graph that sent 20 attention MatMuls back to the CPU, each with a GPU→CPU and CPU→GPU copy, so the GPU sat idle for a large share of every window. `FusedMatMul` is a **forbidden op** (see `FORBIDDEN_OPS` in `scripts/onnx_runtime_contract.py`).
+
 **Log severity:** contract-compliant sessions set `log_severity_level = 3` (ERROR) instead of the default 2 (WARNING) to suppress non-essential ORT warnings at the session level. This does NOT suppress the `device_discovery.cc GetPciBusId` warning that ORT 1.24+ emits on GitHub Linux runners ([microsoft/onnxruntime#27268](https://github.com/microsoft/onnxruntime/issues/27268)) — that warning comes from a statically-initialized logger in the pybind module that hardcodes WARNING and bypasses all Python API and env var control ([microsoft/onnxruntime#27092](https://github.com/microsoft/onnxruntime/issues/27092)). The warning is harmless (GPU device discovery for TRT-RTX EP, irrelevant with CPU EP). The only workaround (redirecting fd 2 during `import onnxruntime`) hides all stderr including real errors, so we accept the warning.
 
 ## Release gate (required before publishing)
@@ -50,7 +52,7 @@ Before tagging a **standard** model release, maintainers MUST:
 
 The repository enforces a **fast CI gate** on every push/PR:
 
-- Protobuf scan for forbidden node domains (currently `com.microsoft.nchwc`) via `scripts/onnx_runtime_contract.py`  
+- Protobuf scan for forbidden node domains (currently `com.microsoft.nchwc`) and forbidden ops (currently `com.microsoft:FusedMatMul`) via `scripts/onnx_runtime_contract.py`  
 - `scripts/export_spectral_core.py` re-checks the graph immediately after ORT writes the optimized file.
 
 The **authoritative** check for releases remains loading with **official ORT** on **macOS arm64** as above.
