@@ -1,11 +1,11 @@
 {
   "channel": "stable",
-  "generation": 20,
+  "generation": 21,
   "previous_release_id": "2026-11-25-002",
-  "release_id": "2026-12-11-000",
-  "release_manifest_sha256": "5210dd1b5e32f92516745c1f80d23e795022020a9611d9b5d24cf6cee92a0587",
-  "release_manifest_size": 32332,
-  "release_manifest_url": "https://github.com/thedavidweng/openkara-models/releases/download/infra-2026-12-11-000/release-manifest.json",
+  "release_id": "2026-12-11-001",
+  "release_manifest_sha256": "46bf24996fc308a304178d555a27ea3f5a61c685bd5c37db64707797d6ae7a61",
+  "release_manifest_size": 32037,
+  "release_manifest_url": "https://github.com/thedavidweng/openkara-models/releases/download/infra-2026-12-11-001/release-manifest.json",
   "schema_version": "openkara.catalog/channel-v2",
-  "updated_at": "2026-12-11T12:10:23Z"
+  "updated_at": "2026-12-11T13:36:16Z"
 }
