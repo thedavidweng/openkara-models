@@ -214,7 +214,7 @@ jobs:
             git add models/source-lock.json
           fi
           # Explicitly verify the stable pointer is not staged.
-          if git diff --cached --name-only | grep -q "^catalog/channels/stable.json$"; then
+          if grep -q "^catalog/channels/stable.json$" <<< "$(git diff --cached --name-only)"; then
             echo "ERROR: stable pointer was staged — aborting" >&2
             git reset HEAD -- catalog/channels/stable.json
             exit 1

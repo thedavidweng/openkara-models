@@ -2,7 +2,7 @@
   "lock_version": "openkara.model-source-lock/v1",
   "models": {
     "htdemucs": {
-      "artifact_id": "htdemucs.spectral.fp32.onnx",
+      "artifact_id": "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
       "demucs_package": {
         "checkpoint_signatures": [
           "955717e8-8726e21a.th"
@@ -12,7 +12,7 @@
         "version": "4.1.0"
       },
       "spectral_core": {
-        "artifact_id": "htdemucs.spectral.fp32.onnx",
+        "artifact_id": "htdemucs.spectral.fp32.b7f0c5f8d51d7c08.onnx",
         "contract": "openkara.spectral-contract/v1",
         "ir_version": 8,
         "loader": "demucs.pretrained.get_model('htdemucs')",
@@ -43,7 +43,7 @@
       }
     },
     "htdemucs_ft": {
-      "artifact_id": "htdemucs_ft.spectral.fp32.onnx",
+      "artifact_id": "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx",
       "demucs_package": {
         "checkpoint_signatures": [
           "f7e0c4bc-ba3fe64a.th",
@@ -56,7 +56,7 @@
         "version": "4.1.0"
       },
       "spectral_core": {
-        "artifact_id": "htdemucs_ft.spectral.fp32.onnx",
+        "artifact_id": "htdemucs_ft.spectral.fp32.b24b8edb994e359a.onnx",
         "contract": "openkara.spectral-contract/v1",
         "ir_version": 8,
         "loader": "demucs.pretrained.get_model('htdemucs_ft')",
