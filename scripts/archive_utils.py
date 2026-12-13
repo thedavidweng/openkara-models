@@ -29,8 +29,9 @@ Two entry points are provided:
 
 from __future__ import annotations
 
-import os
+import hashlib
 import re
+import shutil
 import tarfile
 import zipfile
 from pathlib import Path
@@ -40,10 +41,25 @@ from pathlib import Path
 # archive while stopping zip bombs.
 MAX_MEMBER_COUNT = 10_000
 MAX_EXTRACTED_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
+COPY_BUFFER_SIZE = 1 << 20
 
 
 class UnsafeArchiveError(ValueError):
     """Raised when an archive member violates a safety rule."""
+
+
+def sha256_file(path: Path) -> str:
+    """Return the SHA-256 hex digest of ``path`` without loading it into memory."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(COPY_BUFFER_SIZE), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    """Return the SHA-256 hex digest of ``data``."""
+    return hashlib.sha256(data).hexdigest()
 
 
 def _is_absolute_or_drive(name: str) -> bool:
@@ -106,6 +122,39 @@ def _check_link_escape(member_name: str, linkname: str, base: Path) -> None:
         )
 
 
+def _check_member_count(member_count: int) -> None:
+    if member_count > MAX_MEMBER_COUNT:
+        raise UnsafeArchiveError(
+            f"archive exceeds member count limit ({MAX_MEMBER_COUNT})"
+        )
+
+
+def _check_extracted_size(total_size: int) -> None:
+    if total_size > MAX_EXTRACTED_SIZE:
+        raise UnsafeArchiveError(
+            f"archive exceeds extracted size limit ({MAX_EXTRACTED_SIZE} bytes)"
+        )
+
+
+def _check_duplicate_output(name: str, seen: set[str]) -> None:
+    if name in seen:
+        raise UnsafeArchiveError(f"duplicate normalized output path: {name!r}")
+
+
+def _validate_member_metadata(name: str, member_count: int) -> str:
+    """Apply the shared count and traversal checks for one archive member."""
+    _check_member_count(member_count)
+    return _check_traversal(name)
+
+
+def _validate_file_output(name: str, size: int, total_size: int, seen: set[str]) -> int:
+    """Apply the shared pre-read size and duplicate-output checks."""
+    total_size += size
+    _check_extracted_size(total_size)
+    _check_duplicate_output(name, seen)
+    return total_size
+
+
 def safe_read_archive(archive: Path) -> dict[str, bytes]:
     """Read every file member from a tar.gz or zip archive into memory.
 
@@ -122,52 +171,29 @@ def safe_read_archive(archive: Path) -> dict[str, bytes]:
             members = tar.getmembers()
             for member in members:
                 member_count += 1
-                if member_count > MAX_MEMBER_COUNT:
-                    raise UnsafeArchiveError(
-                        f"archive exceeds member count limit ({MAX_MEMBER_COUNT})"
-                    )
-                name = _check_traversal(member.name)
+                name = _validate_member_metadata(member.name, member_count)
                 if member.issym() or member.islnk():
                     _check_link_escape(member.name, member.linkname, Path("."))
                     continue
                 if not member.isfile():
                     continue
-                if name in seen:
-                    raise UnsafeArchiveError(
-                        f"duplicate normalized output path: {name!r}"
-                    )
+                total_size = _validate_file_output(name, member.size, total_size, seen)
                 f = tar.extractfile(member)
                 if f is None:
                     continue
                 data = f.read()
-                total_size += len(data)
-                if total_size > MAX_EXTRACTED_SIZE:
-                    raise UnsafeArchiveError(
-                        f"archive exceeds extracted size limit ({MAX_EXTRACTED_SIZE} bytes)"
-                    )
                 seen.add(name)
                 files[name] = data
     elif archive.suffix in (".zip", ".whl"):
         with zipfile.ZipFile(archive, "r") as zf:
             for info in zf.infolist():
                 member_count += 1
-                if member_count > MAX_MEMBER_COUNT:
-                    raise UnsafeArchiveError(
-                        f"archive exceeds member count limit ({MAX_MEMBER_COUNT})"
-                    )
+                _check_member_count(member_count)
                 if info.is_dir():
                     continue
                 name = _check_traversal(info.filename)
-                if name in seen:
-                    raise UnsafeArchiveError(
-                        f"duplicate normalized output path: {name!r}"
-                    )
+                total_size = _validate_file_output(name, info.file_size, total_size, seen)
                 data = zf.read(info)
-                total_size += len(data)
-                if total_size > MAX_EXTRACTED_SIZE:
-                    raise UnsafeArchiveError(
-                        f"archive exceeds extracted size limit ({MAX_EXTRACTED_SIZE} bytes)"
-                    )
                 seen.add(name)
                 files[name] = data
     else:
@@ -198,20 +224,12 @@ def safe_extract(archive: Path, dest: Path) -> Path:
             # First pass: validate all members before writing anything.
             for member in members:
                 member_count += 1
-                if member_count > MAX_MEMBER_COUNT:
-                    raise UnsafeArchiveError(
-                        f"archive exceeds member count limit ({MAX_MEMBER_COUNT})"
-                    )
-                _check_traversal(member.name)
+                _validate_member_metadata(member.name, member_count)
                 if member.issym() or member.islnk():
                     _check_link_escape(member.name, member.linkname, base)
                 if member.isfile():
                     total_size += member.size
-                    if total_size > MAX_EXTRACTED_SIZE:
-                        raise UnsafeArchiveError(
-                            f"archive exceeds extracted size limit "
-                            f"({MAX_EXTRACTED_SIZE} bytes)"
-                        )
+                    _check_extracted_size(total_size)
             # Second pass: write files.
             for member in members:
                 name = _normalize(member.name)
@@ -222,49 +240,38 @@ def safe_extract(archive: Path, dest: Path) -> Path:
                     if member.isdir():
                         (base / name).mkdir(parents=True, exist_ok=True)
                     continue
-                if name in seen:
-                    raise UnsafeArchiveError(
-                        f"duplicate normalized output path: {name!r}"
-                    )
+                _check_duplicate_output(name, seen)
                 seen.add(name)
                 out = base / name
                 out.parent.mkdir(parents=True, exist_ok=True)
                 f = tar.extractfile(member)
                 if f is None:
                     continue
-                out.write_bytes(f.read())
+                with f as src, out.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=COPY_BUFFER_SIZE)
     elif archive.suffix in (".zip", ".whl"):
         with zipfile.ZipFile(archive, "r") as zf:
             infos = zf.infolist()
             for info in infos:
                 member_count += 1
-                if member_count > MAX_MEMBER_COUNT:
-                    raise UnsafeArchiveError(
-                        f"archive exceeds member count limit ({MAX_MEMBER_COUNT})"
-                    )
+                _check_member_count(member_count)
                 if info.is_dir():
                     continue
                 _check_traversal(info.filename)
                 total_size += info.file_size
-                if total_size > MAX_EXTRACTED_SIZE:
-                    raise UnsafeArchiveError(
-                        f"archive exceeds extracted size limit "
-                        f"({MAX_EXTRACTED_SIZE} bytes)"
-                    )
+                _check_extracted_size(total_size)
             for info in infos:
                 if info.is_dir():
                     name = _normalize(info.filename)
                     (base / name).mkdir(parents=True, exist_ok=True)
                     continue
                 name = _check_traversal(info.filename)
-                if name in seen:
-                    raise UnsafeArchiveError(
-                        f"duplicate normalized output path: {name!r}"
-                    )
+                _check_duplicate_output(name, seen)
                 seen.add(name)
                 out = base / name
                 out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_bytes(zf.read(info))
+                with zf.open(info) as src, out.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=COPY_BUFFER_SIZE)
     else:
         raise ValueError(f"unknown archive format: {archive.name}")
     return dest
@@ -288,16 +295,6 @@ def installed_size(archive: Path) -> int:
     return total
 
 
-if __name__ == "__main__":
-    # CLI smoke check: python scripts/archive_utils.py <archive>
-    import sys
-    if len(sys.argv) != 2:
-        print("usage: archive_utils.py <archive>", file=sys.stderr)
-        raise SystemExit(2)
-    files = safe_read_archive(Path(sys.argv[1]))
-    print(f"OK: {len(files)} file(s)")
-
-
 def unpack_runtime_headers(archive: Path, source_dir: Path) -> None:
     """Copy a runtime archive's C API headers into a source-shaped tree.
 
@@ -307,9 +304,6 @@ def unpack_runtime_headers(archive: Path, source_dir: Path) -> None:
     The smoke and comparison harnesses include the C API header as
     ``<onnxruntime/core/session/onnxruntime_c_api.h>`` under ``source_dir``.
     """
-    import shutil
-    import tarfile
-
     from ort_api_version import HEADER_REL
 
     target = source_dir / Path(HEADER_REL).parent
@@ -324,6 +318,16 @@ def unpack_runtime_headers(archive: Path, source_dir: Path) -> None:
                 if not re.fullmatch(r"[A-Za-z0-9_]+\.(h|inc)", name):
                     raise ValueError(f"unexpected header name: {member.name}")
                 with tar.extractfile(member) as inp, (target / name).open("wb") as out:
-                    shutil.copyfileobj(inp, out)
+                    shutil.copyfileobj(inp, out, length=COPY_BUFFER_SIZE)
     if not (target / "onnxruntime_c_api.h").is_file():
         raise ValueError(f"{archive} does not include the C API header")
+
+
+if __name__ == "__main__":
+    # CLI smoke check: python scripts/archive_utils.py <archive>
+    import sys
+    if len(sys.argv) != 2:
+        print("usage: archive_utils.py <archive>", file=sys.stderr)
+        raise SystemExit(2)
+    files = safe_read_archive(Path(sys.argv[1]))
+    print(f"OK: {len(files)} file(s)")
