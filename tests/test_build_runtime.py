@@ -24,6 +24,7 @@ SCRIPTS_DIR = ROOT_DIR / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import build_runtime as br  # noqa: E402
+import runtime_toolchain as rt  # noqa: E402
 
 
 class LockedFlagTests(unittest.TestCase):
@@ -289,6 +290,68 @@ class CloneFaithfulnessTests(unittest.TestCase):
             self.assertIn("core.eol=lf", cmd)
 
 
+class ToolchainProbeTests(unittest.TestCase):
+    def test_version_ge_is_reexported(self):
+        self.assertIs(br._version_ge, rt._version_ge)
+        self.assertTrue(br._version_ge("3.28.3", "3.28"))
+        self.assertFalse(br._version_ge("3.27.9", "3.28"))
+
+    def test_linux_toolchain_uses_linux_probes(self):
+        calls: list[str] = []
+
+        def probe(name):
+            return lambda tc, errors: calls.append(name)
+
+        with mock.patch.object(rt, "_check_python", probe("python")), \
+             mock.patch.object(rt, "_check_cmake", probe("cmake")), \
+             mock.patch.object(rt, "_check_xcode", probe("xcode")), \
+             mock.patch.object(rt, "_check_gcc", probe("gcc")), \
+             mock.patch.object(rt, "_check_windows_toolchain", probe("windows")):
+            rt._assert_toolchain({"toolchain": {}}, "x86_64-unknown-linux-gnu")
+        self.assertEqual(calls, ["python", "cmake", "gcc"])
+
+    def test_darwin_toolchain_uses_xcode_probe(self):
+        calls: list[str] = []
+
+        def probe(name):
+            return lambda tc, errors: calls.append(name)
+
+        with mock.patch.object(rt, "_check_python", probe("python")), \
+             mock.patch.object(rt, "_check_cmake", probe("cmake")), \
+             mock.patch.object(rt, "_check_xcode", probe("xcode")), \
+             mock.patch.object(rt, "_check_gcc", probe("gcc")), \
+             mock.patch.object(rt, "_check_windows_toolchain", probe("windows")):
+            rt._assert_toolchain({"toolchain": {}}, "aarch64-apple-darwin")
+        self.assertEqual(calls, ["python", "cmake", "xcode"])
+
+    def test_windows_toolchain_uses_windows_probe(self):
+        calls: list[str] = []
+
+        def probe(name):
+            return lambda tc, errors: calls.append(name)
+
+        with mock.patch.object(rt, "_check_python", probe("python")), \
+             mock.patch.object(rt, "_check_cmake", probe("cmake")), \
+             mock.patch.object(rt, "_check_xcode", probe("xcode")), \
+             mock.patch.object(rt, "_check_gcc", probe("gcc")), \
+             mock.patch.object(rt, "_check_windows_toolchain", probe("windows")):
+            rt._assert_toolchain({"toolchain": {}}, "x86_64-pc-windows-msvc")
+        self.assertEqual(calls, ["python", "cmake", "windows"])
+
+    def test_check_gcc_reports_major_mismatch(self):
+        errors: list[str] = []
+        result = mock.MagicMock(returncode=0, stdout="gcc (Ubuntu 12.3.0) 12.3.0\n")
+        with mock.patch.object(rt.subprocess, "run", return_value=result):
+            rt._check_gcc({"gcc_version": "13"}, errors)
+        self.assertEqual(errors, ["gcc major version: expected 13, got 12"])
+
+    def test_check_cmake_reports_missing_binary(self):
+        errors: list[str] = []
+        with mock.patch.object(rt.subprocess, "run", side_effect=FileNotFoundError):
+            rt._check_cmake({}, errors)
+        self.assertEqual(errors, ["cmake: not found on PATH"])
+
+
 class WindowsPatchToolchainTests(unittest.TestCase):
     """Windows targets require GNU patch >= 2.8 so FetchContent applies
     cmake/patches/onnx/onnx.patch without hunk failures on scoped_resource.h."""
@@ -312,8 +375,8 @@ class WindowsPatchToolchainTests(unittest.TestCase):
             }
         }
         with mock.patch.object(Path, "is_file", return_value=True):
-            with mock.patch.object(br.subprocess, "run", return_value=mock.MagicMock(returncode=0, stdout="17.10.0\n")):
-                with mock.patch.object(br, "_find_windows_patch", return_value=None):
+            with mock.patch.object(rt.subprocess, "run", return_value=mock.MagicMock(returncode=0, stdout="17.10.0\n")):
+                with mock.patch.object(rt, "_find_windows_patch", return_value=None):
                     with self.assertRaises(RuntimeError) as ctx:
                         br._assert_toolchain(lock, "x86_64-pc-windows-msvc")
                     self.assertIn("patch: not found", str(ctx.exception))
@@ -341,8 +404,8 @@ class WindowsPatchToolchainTests(unittest.TestCase):
             return m
 
         with mock.patch.object(Path, "is_file", return_value=True):
-            with mock.patch.object(br.subprocess, "run", side_effect=fake_run):
-                with mock.patch.object(br, "_find_windows_patch", return_value=fake_patch):
+            with mock.patch.object(rt.subprocess, "run", side_effect=fake_run):
+                with mock.patch.object(rt, "_find_windows_patch", return_value=fake_patch):
                     with self.assertRaises(RuntimeError) as ctx:
                         br._assert_toolchain(lock, "x86_64-pc-windows-msvc")
                     self.assertIn("patch version: expected >= 2.8, got 2.7.6", str(ctx.exception))
@@ -370,8 +433,8 @@ class WindowsPatchToolchainTests(unittest.TestCase):
             return m
 
         with mock.patch.object(Path, "is_file", return_value=True):
-            with mock.patch.object(br.subprocess, "run", side_effect=fake_run):
-                with mock.patch.object(br, "_find_windows_patch", return_value=fake_patch):
+            with mock.patch.object(rt.subprocess, "run", side_effect=fake_run):
+                with mock.patch.object(rt, "_find_windows_patch", return_value=fake_patch):
                     # Should not raise
                     br._assert_toolchain(lock, "x86_64-pc-windows-msvc")
 

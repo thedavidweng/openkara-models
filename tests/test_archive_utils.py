@@ -23,6 +23,8 @@ import unittest
 import zipfile
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -203,6 +205,76 @@ class UnknownFormatTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_sha256_helpers_match_file_and_bytes(tmp_path):
+    payload = b"openkara" * 1024
+    path = tmp_path / "payload.bin"
+    path.write_bytes(payload)
+    assert archive_utils.sha256_bytes(payload) == archive_utils.sha256_file(path)
+    assert len(archive_utils.sha256_file(path)) == 64
+
+
+def test_safe_read_tar_checks_size_before_read(tmp_path, monkeypatch):
+    archive = tmp_path / "oversized.tar.gz"
+    _make_tar([("big.bin", b"x" * 200, {})], archive)
+    monkeypatch.setattr(archive_utils, "MAX_EXTRACTED_SIZE", 100)
+
+    def forbidden_extractfile(self, member):
+        raise AssertionError("tar member was read before its declared size was checked")
+
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", forbidden_extractfile)
+    with pytest.raises(archive_utils.UnsafeArchiveError, match="size limit"):
+        archive_utils.safe_read_archive(archive)
+
+
+def test_safe_read_zip_checks_size_before_read(tmp_path, monkeypatch):
+    archive = tmp_path / "oversized.zip"
+    _make_zip([("big.bin", b"x" * 200)], archive)
+    monkeypatch.setattr(archive_utils, "MAX_EXTRACTED_SIZE", 100)
+
+    def forbidden_read(self, name):
+        raise AssertionError("zip member was read before its declared size was checked")
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", forbidden_read)
+    with pytest.raises(archive_utils.UnsafeArchiveError, match="size limit"):
+        archive_utils.safe_read_archive(archive)
+
+
+def test_safe_extract_streams_tar_members(tmp_path, monkeypatch):
+    archive = tmp_path / "stream.tar.gz"
+    payload = b"tar payload"
+    _make_tar([("payload.bin", payload, {})], archive)
+    calls: list[int] = []
+    real_copyfileobj = archive_utils.shutil.copyfileobj
+
+    def spy_copyfileobj(src, dst, length=0):
+        calls.append(length)
+        return real_copyfileobj(src, dst, length=length)
+
+    monkeypatch.setattr(archive_utils.shutil, "copyfileobj", spy_copyfileobj)
+    dest = tmp_path / "out"
+    archive_utils.safe_extract(archive, dest)
+    assert calls == [archive_utils.COPY_BUFFER_SIZE]
+    assert (dest / "payload.bin").read_bytes() == payload
+
+
+def test_safe_extract_streams_zip_members(tmp_path, monkeypatch):
+    archive = tmp_path / "stream.zip"
+    payload = b"zip payload"
+    _make_zip([("payload.bin", payload)], archive)
+    calls: list[int] = []
+    real_copyfileobj = archive_utils.shutil.copyfileobj
+
+    def spy_copyfileobj(src, dst, length=0):
+        calls.append(length)
+        return real_copyfileobj(src, dst, length=length)
+
+    monkeypatch.setattr(archive_utils.shutil, "copyfileobj", spy_copyfileobj)
+    dest = tmp_path / "out"
+    archive_utils.safe_extract(archive, dest)
+    assert calls == [archive_utils.COPY_BUFFER_SIZE]
+    assert (dest / "payload.bin").read_bytes() == payload
 
 
 def test_unpack_runtime_headers_builds_source_shaped_tree(tmp_path):

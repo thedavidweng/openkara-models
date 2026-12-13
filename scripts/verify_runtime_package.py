@@ -17,11 +17,8 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
-import tarfile
-import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -30,12 +27,8 @@ LOCK_PATH = ROOT / "ort" / "source-lock.json"
 PACKAGES_DIR = ROOT / "ort" / "packages"
 
 sys.path.insert(0, str(ROOT / "scripts"))
-import ort_api_version  # noqa: E402
 import archive_utils  # noqa: E402
-
-
-def _sha256_bytes(b: bytes) -> str:
-    return hashlib.sha256(b).hexdigest()
+import ort_api_version  # noqa: E402
 
 
 def _load_lock() -> dict[str, Any]:
@@ -75,49 +68,10 @@ def _target_from_archive_name(name: str) -> tuple[str, bool]:
     return target, is_reduced
 
 
-def verify_archive(archive: Path, lock: dict[str, Any]) -> list[str]:
-    """Returns a list of error strings (empty = OK)."""
+def _verify_upstream_headers(files: dict[str, bytes], manifest: dict[str, Any],
+                             lock: dict[str, Any]) -> list[str]:
+    """Verify packaged C API headers against the exact pinned upstream blobs."""
     errors: list[str] = []
-
-    try:
-        target, is_reduced = _target_from_archive_name(archive.name)
-    except ValueError as e:
-        return [str(e)]
-
-    if target not in lock["targets"]:
-        return [f"unknown target: {target}"]
-
-    target_config = lock["targets"][target]
-    expected_lib = target_config["artifact_name"]
-    expected_companions = target_config.get("companion_libraries", [])
-
-    try:
-        files = _extract_archive(archive)
-    except Exception as e:
-        return [f"failed to extract archive: {e}"]
-
-    # Check build manifest exists.
-    if "build-manifest.json" not in files:
-        errors.append("missing build-manifest.json")
-        return errors
-
-    manifest = json.loads(files["build-manifest.json"])
-
-    # Verify upstream commit matches.
-    if manifest.get("build", {}).get("commit_sha") != lock["upstream"]["commit_sha"]:
-        errors.append(
-            f"commit_sha mismatch: manifest={manifest.get('build', {}).get('commit_sha')} "
-            f"lock={lock['upstream']['commit_sha']}"
-        )
-
-    if manifest.get("build", {}).get("tag") != lock["upstream"]["tag"]:
-        errors.append(
-            f"tag mismatch: manifest={manifest.get('build', {}).get('tag')} "
-            f"lock={lock['upstream']['tag']}"
-        )
-
-    # Always verify against the exact locked upstream header; never trust a
-    # mutable local checkout or a package's self-reported API level.
     try:
         header = ort_api_version.pinned_header(lock["upstream"])
         header_api = ort_api_version.parse_header(header.decode("utf-8"))
@@ -128,6 +82,7 @@ def verify_archive(archive: Path, lock: dict[str, Any]) -> list[str]:
         if "onnxruntime_c_api.h" not in manifest.get("files", {}):
             errors.append("build manifest missing C API header digest")
         pinned = {}
+
         def read_dependency(name):
             pinned[name] = ort_api_version.pinned_header(lock["upstream"], name)
             return pinned[name]
@@ -139,40 +94,70 @@ def verify_archive(archive: Path, lock: dict[str, Any]) -> list[str]:
                 errors.append(f"build manifest missing {name} digest")
     except (OSError, ValueError) as e:
         errors.append(f"cannot verify pinned upstream C API header: {e}")
+    return errors
 
-    # Verify all files in manifest have correct digests.
+
+def _verify_manifest_digests(files: dict[str, bytes],
+                             manifest: dict[str, Any]) -> list[str]:
+    """Verify every manifest file entry against the archived bytes."""
+    errors: list[str] = []
     for rel, expected in manifest.get("files", {}).items():
         if rel not in files:
             errors.append(f"manifest references missing file: {rel}")
             continue
-        actual_sha = _sha256_bytes(files[rel])
+        actual_sha = archive_utils.sha256_bytes(files[rel])
         if actual_sha != expected["sha256"]:
             errors.append(f"sha256 mismatch for {rel}")
         if len(files[rel]) != expected["size"]:
             errors.append(f"size mismatch for {rel}")
+    return errors
 
-    # Check expected library is present.
+
+def _verify_required_files(files: dict[str, bytes],
+                           target_config: dict[str, Any]) -> list[str]:
+    """Verify runtime libraries and required license/notice files."""
+    errors: list[str] = []
+    expected_lib = target_config["artifact_name"]
+    expected_companions = target_config.get("companion_libraries", [])
+
     lib_found = any(f.endswith(expected_lib) for f in files)
     if not lib_found:
         errors.append(f"missing runtime library: {expected_lib}")
 
-    # Check companion libraries.
     for comp in expected_companions:
         comp_found = any(f.endswith(comp) for f in files)
         if not comp_found:
             errors.append(f"missing companion library: {comp}")
 
-    # Check license/notice presence.
     has_license = any("LICENSE" in f.upper() for f in files)
     if not has_license:
         errors.append("missing LICENSE file")
     has_notice = any("NOTICE" in f.upper() or "THIRDPARTY" in f.upper() for f in files)
     if not has_notice:
         errors.append("missing NOTICE file")
+    return errors
+
+
+def _verify_build_metadata(files: dict[str, bytes], manifest: dict[str, Any],
+                           lock: dict[str, Any], is_reduced: bool) -> list[str]:
+    """Verify build identity, reproducibility, reduced-build, and supply-chain metadata."""
+    errors: list[str] = []
+    build_meta = manifest.get("build", {})
+
+    if build_meta.get("commit_sha") != lock["upstream"]["commit_sha"]:
+        errors.append(
+            f"commit_sha mismatch: manifest={build_meta.get('commit_sha')} "
+            f"lock={lock['upstream']['commit_sha']}"
+        )
+
+    if build_meta.get("tag") != lock["upstream"]["tag"]:
+        errors.append(
+            f"tag mismatch: manifest={build_meta.get('tag')} "
+            f"lock={lock['upstream']['tag']}"
+        )
 
     # Reproducibility: build manifest must not contain build_host (hostname
     # varies per build host and breaks reproducibility).
-    build_meta = manifest.get("build", {})
     if "build_host" in build_meta:
         errors.append(
             "build-manifest.json contains build_host field; remove it for "
@@ -214,7 +199,7 @@ def verify_archive(archive: Path, lock: dict[str, Any]) -> list[str]:
                     f"required-operators config not found: {ops_config_path}"
                 )
             else:
-                expected_ops_sha = _sha256_bytes(ops_config_path.read_bytes())
+                expected_ops_sha = archive_utils.sha256_bytes(ops_config_path.read_bytes())
                 actual_ops_sha = build_meta.get("ops_config_sha256")
                 if actual_ops_sha != expected_ops_sha:
                     errors.append(
@@ -236,7 +221,7 @@ def verify_archive(archive: Path, lock: dict[str, Any]) -> list[str]:
         if fname not in files:
             errors.append(f"archive missing supply-chain file: {fname}")
             continue
-        actual_sha = _sha256_bytes(files[fname])
+        actual_sha = archive_utils.sha256_bytes(files[fname])
         if actual_sha != ref["sha256"]:
             errors.append(f"{fname}: sha256 mismatch (manifest={ref['sha256'][:12]}... actual={actual_sha[:12]}...)")
         if len(files[fname]) != ref["size"]:
@@ -264,6 +249,38 @@ def verify_archive(archive: Path, lock: dict[str, Any]) -> list[str]:
         except json.JSONDecodeError as e:
             errors.append(f"provenance.json: invalid JSON: {e}")
 
+    return errors
+
+
+def verify_archive(archive: Path, lock: dict[str, Any]) -> list[str]:
+    """Returns a list of error strings (empty = OK)."""
+    errors: list[str] = []
+
+    try:
+        target, is_reduced = _target_from_archive_name(archive.name)
+    except ValueError as e:
+        return [str(e)]
+
+    if target not in lock["targets"]:
+        return [f"unknown target: {target}"]
+
+    target_config = lock["targets"][target]
+
+    try:
+        files = _extract_archive(archive)
+    except Exception as e:
+        return [f"failed to extract archive: {e}"]
+
+    # Check build manifest exists.
+    if "build-manifest.json" not in files:
+        errors.append("missing build-manifest.json")
+        return errors
+
+    manifest = json.loads(files["build-manifest.json"])
+    errors.extend(_verify_build_metadata(files, manifest, lock, is_reduced))
+    errors.extend(_verify_upstream_headers(files, manifest, lock))
+    errors.extend(_verify_manifest_digests(files, manifest))
+    errors.extend(_verify_required_files(files, target_config))
     return errors
 
 
