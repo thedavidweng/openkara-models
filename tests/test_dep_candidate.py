@@ -602,3 +602,46 @@ def test_update_plugin_lock_verifies_sha_and_ort_compatibility(tmp_path, monkeyp
     updated = json.loads(plugin_lock_path.read_text())
     assert updated["package"]["version"] == "0.6.0"
     assert plugin_package.validate_lock(updated, nuget_lock) == []
+
+
+def test_inspect_nupkg_members_reads_each_member_once(tmp_path, monkeypatch) -> None:
+    import zipfile
+    import generate_dep_candidate as g
+
+    nupkg = tmp_path / "package.nupkg"
+    include = "build/native/include/"
+    members = {
+        "LICENSE": b"license",
+        "ThirdPartyNotices.txt": b"notices",
+        include + "onnxruntime_c_api.h": b'#define ORT_API_VERSION 33\n#include "onnxruntime_ep_c_api.h"\n',
+        include + "onnxruntime_ep_c_api.h": b"// ep\n",
+    }
+    with zipfile.ZipFile(nupkg, "w") as zf:
+        for name, data in members.items():
+            zf.writestr(name, data)
+
+    reads: dict[str, int] = {}
+    original_read = zipfile.ZipFile.read
+
+    def counting_read(self, name, *args, **kwargs):
+        reads[str(name)] = reads.get(str(name), 0) + 1
+        return original_read(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", counting_read)
+    inspected = g._inspect_nupkg_members(
+        nupkg,
+        targets={},
+        common={
+            "include": include.rstrip("/"),
+            "LICENSE": "LICENSE",
+            "ThirdPartyNotices.txt": "ThirdPartyNotices.txt",
+        },
+        old_members={},
+        version="1.33.0",
+        old_version="1.32.0",
+    )
+
+    assert inspected["api_version"] == 33
+    assert set(inspected["members"]) == set(members)
+    assert sorted(reads.values()) == [1] * len(members)
+    assert set(reads) == set(members)

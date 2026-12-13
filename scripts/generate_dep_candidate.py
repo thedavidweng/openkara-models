@@ -111,17 +111,9 @@ def _current_intel_summary(root: Path = ROOT) -> dict[str, Any] | None:
     return None
 
 
-def update_ort_lock(
-    tag: str,
-    commit_sha: str,
-    cache_dir: Path | None = None,
-    reuse_cache: bool = False,
-) -> dict[str, Any]:
-    """Verify the NuGet release, refresh ort/nuget-lock.json and ort/source-lock.json."""
+def _validate_ort_inputs(tag: str, commit_sha: str) -> str:
+    """Validate an ORT tag/commit pair against the NuGet nuspec."""
     import nuget_package
-    import ort_api_version
-    import repackage_nuget_runtime
-    from validate_source_lock import validate_lock
 
     tag_match = _TAG_RE.fullmatch(tag)
     if tag_match is None:
@@ -132,36 +124,39 @@ def update_ort_lock(
     version = tag[1:]
     if nuget_package.nuspec_commit(PACKAGE_ID, version) != commit_sha:
         raise ValueError("ORT tag does not resolve to the requested commit")
+    return version
 
-    source_lock = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
-    nuget_lock = json.loads(NUGET_LOCK_PATH.read_text(encoding="utf-8"))
-    old_tag = source_lock["upstream"]["tag"]
-    old_commit = source_lock["upstream"]["commit_sha"]
-    old_version = nuget_lock["package"]["version"]
 
-    pkg_url = nuget_package.package_url(PACKAGE_ID, version)
-    dest = (cache_dir or (ROOT / "ort" / "nuget-cache")) / f"{PACKAGE_ID}.{version}.nupkg"
-    nupkg = nuget_package.download_unpinned(pkg_url, dest, reuse_existing=reuse_cache)
-    pkg_size, pkg_sha256 = nuget_package.sha256_file(nupkg)
-    verify_output = nuget_package.verify_signatures(nupkg, PACKAGE_ID, version)
-    signers = nuget_package.parse_signers(verify_output)
+def _inspect_nupkg_members(
+    nupkg: Path,
+    targets: dict[str, Any],
+    common: dict[str, Any],
+    old_members: dict[str, Any],
+    version: str,
+    old_version: str,
+) -> dict[str, Any]:
+    """Inspect a NuGet archive, reading each required zip member at most once."""
+    import ort_api_version
 
-    targets = _retarget_version(nuget_lock["targets"], old_version, version)
-    common = dict(nuget_lock["common"])
     include_prefix = common["include"].rstrip("/") + "/"
-
     with zipfile.ZipFile(nupkg) as package:
         names = set(package.namelist())
-        has_osx_x64 = "runtimes/osx-x64/native/libonnxruntime.dylib" in names
+        member_bytes: dict[str, bytes] = {}
+
+        def read_member(name: str) -> bytes:
+            if name not in member_bytes:
+                member_bytes[name] = package.read(name)
+            return member_bytes[name]
+
+        def read_header(name: str) -> bytes:
+            return read_member(f"{include_prefix}{name}")
+
         header_names = sorted(
             name for name in names
             if name.startswith(include_prefix) and not name.endswith("/")
         )
         if f"{include_prefix}onnxruntime_c_api.h" not in header_names:
             raise ValueError(f"{PACKAGE_ID} {version} is missing {include_prefix}onnxruntime_c_api.h")
-
-        def read_header(name: str) -> bytes:
-            return package.read(f"{include_prefix}{name}")
 
         required_headers = ort_api_version.required_headers(read_header("onnxruntime_c_api.h"), read_header)
         for req_header in required_headers:
@@ -175,12 +170,11 @@ def update_ort_lock(
                 if source not in member_names:
                     member_names.append(source)
 
-        old_members = nuget_lock.get("members", {})
         members: dict[str, Any] = {}
         for name in sorted(set(member_names)):
             if name not in names:
                 raise ValueError(f"{PACKAGE_ID} {version} missing required member: {name}")
-            data = package.read(name)
+            data = read_member(name)
             digest = hashlib.sha256(data).hexdigest()
             entry: dict[str, Any] = {"size": len(data), "sha256": digest}
             if name == "runtimes/osx-arm64/native/libonnxruntime.dylib":
@@ -197,6 +191,32 @@ def update_ort_lock(
                         if extra in prev:
                             entry[extra] = prev[extra]
             members[name] = entry
+
+    return {
+        "api_version": api_version,
+        "has_osx_x64": "runtimes/osx-x64/native/libonnxruntime.dylib" in names,
+        "members": members,
+    }
+
+
+def _build_updated_ort_locks(
+    tag: str,
+    commit_sha: str,
+    version: str,
+    source_lock: dict[str, Any],
+    nuget_lock: dict[str, Any],
+    pkg_url: str,
+    pkg_size: int,
+    pkg_sha256: str,
+    signers: dict[str, Any],
+    common: dict[str, Any],
+    targets: dict[str, Any],
+    members: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build and validate the updated NuGet and source locks without writing them."""
+    import nuget_package
+    import repackage_nuget_runtime
+    from validate_source_lock import validate_lock
 
     updated_nuget_lock = {
         "schema_version": nuget_lock["schema_version"],
@@ -228,6 +248,41 @@ def update_ort_lock(
     source_errors = validate_lock(source_lock)
     if source_errors:
         raise ValueError("; ".join(source_errors))
+    return updated_nuget_lock, source_lock
+
+
+def update_ort_lock(
+    tag: str,
+    commit_sha: str,
+    cache_dir: Path | None = None,
+    reuse_cache: bool = False,
+) -> dict[str, Any]:
+    """Verify the NuGet release, refresh ort/nuget-lock.json and ort/source-lock.json."""
+    import nuget_package
+
+    version = _validate_ort_inputs(tag, commit_sha)
+    source_lock = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
+    nuget_lock = json.loads(NUGET_LOCK_PATH.read_text(encoding="utf-8"))
+    old_tag = source_lock["upstream"]["tag"]
+    old_commit = source_lock["upstream"]["commit_sha"]
+    old_version = nuget_lock["package"]["version"]
+
+    pkg_url = nuget_package.package_url(PACKAGE_ID, version)
+    dest = (cache_dir or (ROOT / "ort" / "nuget-cache")) / f"{PACKAGE_ID}.{version}.nupkg"
+    nupkg = nuget_package.download_unpinned(pkg_url, dest, reuse_existing=reuse_cache)
+    pkg_size, pkg_sha256 = nuget_package.sha256_file(nupkg)
+    verify_output = nuget_package.verify_signatures(nupkg, PACKAGE_ID, version)
+    signers = nuget_package.parse_signers(verify_output)
+
+    targets = _retarget_version(nuget_lock["targets"], old_version, version)
+    common = dict(nuget_lock["common"])
+    inspected = _inspect_nupkg_members(
+        nupkg, targets, common, nuget_lock.get("members", {}), version, old_version
+    )
+    updated_nuget_lock, source_lock = _build_updated_ort_locks(
+        tag, commit_sha, version, source_lock, nuget_lock, pkg_url, pkg_size,
+        pkg_sha256, signers, common, targets, inspected["members"]
+    )
 
     NUGET_LOCK_PATH.write_text(json.dumps(updated_nuget_lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     LOCK_PATH.write_text(json.dumps(source_lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -241,12 +296,12 @@ def update_ort_lock(
         "new_commit": commit_sha,
         "lock_path": str(LOCK_PATH),
         "nuget_lock_path": str(NUGET_LOCK_PATH),
-        "ort_api_version": api_version,
+        "ort_api_version": inspected["api_version"],
         "nuget_package": updated_nuget_lock["package"],
         "source_lock_submodules_refreshed": False,
         "intel_macos": {
-            "status": "nuget" if has_osx_x64 else "carried-forward-on-upstream-unavailable",
-            "has_nuget_osx_x64": has_osx_x64,
+            "status": "nuget" if inspected["has_osx_x64"] else "carried-forward-on-upstream-unavailable",
+            "has_nuget_osx_x64": inspected["has_osx_x64"],
             "previous": previous_intel,
         },
     }
@@ -266,29 +321,16 @@ def _locked_ort_c_api_level(nuget_lock: dict[str, Any], cache_dir: Path | None) 
     return ort_api_version.parse_header(header)
 
 
-def update_plugin_lock(
-    plugin: str,
+def _resolve_plugin_wheels(
     version: str,
-    cache_dir: Path | None = None,
-    reuse_cache: bool = False,
-    ort_c_api_level: int | None = None,
-) -> dict[str, Any]:
-    """Verify a PyPI plugin release against locked ORT and refresh ort/plugin-lock.json."""
+    plugin_lock: dict[str, Any],
+    locked_ort_version: str,
+    resolved_api_level: int,
+    cache_dir: Path | None,
+    reuse_cache: bool,
+) -> tuple[dict[str, Any], str, str]:
+    """Download and compatibility-check every target wheel for a plugin release."""
     import plugin_package
-
-    if plugin != plugin_package.PROVIDER:
-        raise ValueError(f"unsupported plugin: {plugin!r}")
-    plugin_package.parse_semver(version)
-
-    plugin_lock = json.loads(PLUGIN_LOCK_PATH.read_text(encoding="utf-8"))
-    nuget_lock = json.loads(NUGET_LOCK_PATH.read_text(encoding="utf-8"))
-    old_version = plugin_lock["package"]["version"]
-    locked_ort_version = nuget_lock["package"]["version"]
-    resolved_api_level = (
-        ort_c_api_level
-        if ort_c_api_level is not None
-        else _locked_ort_c_api_level(nuget_lock, cache_dir)
-    )
 
     pypi_data = plugin_package.fetch_pypi_json(version)
     release_files = pypi_data.get("urls") or pypi_data.get("releases", {}).get(version, [])
@@ -348,6 +390,21 @@ def update_plugin_lock(
             "library_member": compat["library_member"],
             "members": compat["members"],
         }
+    return updated_targets, requires_python, min_ort_version
+
+
+def _build_updated_plugin_lock(
+    version: str,
+    plugin_lock: dict[str, Any],
+    nuget_lock: dict[str, Any],
+    locked_ort_version: str,
+    resolved_api_level: int,
+    updated_targets: dict[str, Any],
+    requires_python: str,
+    min_ort_version: str,
+) -> dict[str, Any]:
+    """Build and validate the updated plugin lock without writing it."""
+    import plugin_package
 
     updated_lock = {
         "schema_version": plugin_lock["schema_version"],
@@ -370,6 +427,39 @@ def update_plugin_lock(
     errors = plugin_package.validate_lock(updated_lock, nuget_lock)
     if errors:
         raise ValueError("; ".join(errors))
+    return updated_lock
+
+
+def update_plugin_lock(
+    plugin: str,
+    version: str,
+    cache_dir: Path | None = None,
+    reuse_cache: bool = False,
+    ort_c_api_level: int | None = None,
+) -> dict[str, Any]:
+    """Verify a PyPI plugin release against locked ORT and refresh ort/plugin-lock.json."""
+    import plugin_package
+
+    if plugin != plugin_package.PROVIDER:
+        raise ValueError(f"unsupported plugin: {plugin!r}")
+    plugin_package.parse_semver(version)
+
+    plugin_lock = json.loads(PLUGIN_LOCK_PATH.read_text(encoding="utf-8"))
+    nuget_lock = json.loads(NUGET_LOCK_PATH.read_text(encoding="utf-8"))
+    old_version = plugin_lock["package"]["version"]
+    locked_ort_version = nuget_lock["package"]["version"]
+    resolved_api_level = (
+        ort_c_api_level
+        if ort_c_api_level is not None
+        else _locked_ort_c_api_level(nuget_lock, cache_dir)
+    )
+    updated_targets, requires_python, min_ort_version = _resolve_plugin_wheels(
+        version, plugin_lock, locked_ort_version, resolved_api_level, cache_dir, reuse_cache
+    )
+    updated_lock = _build_updated_plugin_lock(
+        version, plugin_lock, nuget_lock, locked_ort_version, resolved_api_level,
+        updated_targets, requires_python, min_ort_version
+    )
 
     PLUGIN_LOCK_PATH.write_text(json.dumps(updated_lock, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return {
@@ -393,104 +483,9 @@ def update_plugin_lock(
         },
     }
 
-def generate_candidate_summary(changes: dict[str, Any]) -> str:
-    """Generate a Markdown summary for the candidate PR body."""
-    lines = ["## Dependency update candidate", ""]
-    if changes["type"] == "ort":
-        pkg = changes.get("nuget_package", {})
-        signers = pkg.get("signers", {})
-        intel = changes.get("intel_macos", {})
-        prev_intel = intel.get("previous") or {}
-        lines.extend([
-            "**Type:** ONNX Runtime NuGet update",
-            f"**Old:** `{changes['old_tag']}` (`{changes['old_commit'][:12]}`)",
-            f"**New:** `{changes['new_tag']}` (`{changes['new_commit'][:12]}`)",
-        ])
-        if pkg:
-            lines.extend([
-                f"**NuGet package:** `{pkg['id']} {pkg['version']}` (`{pkg['size']}` bytes, sha256 `{pkg['sha256']}`)",
-                f"**NuGet URL:** {pkg['url']}",
-                f"**Verified signers:** author `{signers.get('author', {}).get('sha256_fingerprint', 'n/a')[:16]}...`, "
-                f"repository `{signers.get('repository', {}).get('sha256_fingerprint', 'n/a')[:16]}...`",
-            ])
-        if changes.get("ort_api_version") is not None:
-            lines.append(f"**ORT C API version:** `{changes['ort_api_version']}`")
 
-        lines.extend(["", "### Intel macOS (`x86_64-apple-darwin`) status", ""])
-        if intel.get("has_nuget_osx_x64"):
-            lines.append("- `Microsoft.ML.OnnxRuntime` ships `osx-x64` in this release.")
-        else:
-            prev_desc = (
-                f"`{prev_intel.get('tag') or 'unknown'}` (`{prev_intel['artifact_id']}`, "
-                f"sha256 `{prev_intel['archive_digest'][:12]}...`)"
-                if prev_intel else "the previous verified `stable-v2` Intel macOS archive"
-            )
-            lines.extend([
-                "- **Degraded (carried forward if upstream source is unavailable):** `Microsoft.ML.OnnxRuntime` on nuget.org does not ship an `osx-x64` binary.",
-                f"- If `github.com/microsoft/onnxruntime` cannot be cloned, `ort-build.yml` keeps {prev_desc} and runs Rosetta smoke against it rather than failing this candidate.",
-            ])
-
-        if not changes.get("source_lock_submodules_refreshed", True):
-            lines.extend([
-                "",
-                "### Source lock note",
-                "",
-                "- Derived `(tag, commit_sha)` from nuget.org without calling the GitHub API; `ort/source-lock.json` `submodules` and `deps.entries` were preserved as-is.",
-            ])
-
-        lines.extend([
-            "",
-            "### Required coupled changes",
-            "",
-            "- [ ] Verify the signed NuGet repackage and native smoke tests (`official-runtime-smoke.yml`)",
-            "- [ ] Pass Linux runtime differential & performance gates (`quality-gates.yml`)",
-            "- [ ] Check Intel macOS runtime build or verified carry-forward (`ort-build.yml`)",
-            "- [ ] Publish and promote the v2 catalog (`catalog-release-v2.yml`) after review",
-            "",
-            "### Review checklist",
-            "",
-            "- [ ] Runtime comparison passes",
-            "- [ ] NuGet signature verification and member digests match",
-            "- [ ] Intel macOS status (rebuilt or carried forward) is acceptable for this release",
-            "- [ ] No stable pointer changed",
-        ])
-    elif changes["type"] == "plugin":
-        lines.extend([
-            "**Type:** ONNX Runtime WebGPU plugin update (PyPI)",
-            f"**Package:** `{changes['package_name']}`",
-            f"**Old:** `{changes['old_version']}`",
-            f"**New:** `{changes['new_version']}`",
-            f"**Locked ORT compatibility:** `v{changes['ort_version']}` (C API `{changes['ort_c_api_level']}`, plugin requires `>= {changes['min_ort_version']}`)",
-            "",
-            "### Verified wheels",
-            "",
-        ])
-        for target, info in sorted(changes.get("targets", {}).items()):
-            lines.append(
-                f"- `{target}`: `{info['filename']}` (`{info['size']}` bytes, sha256 `{info['sha256']}`)"
-            )
-        lines.extend([
-            "",
-            "### Required coupled changes",
-            "",
-            "- [ ] Run WebGPU plugin smoke and quality gates (`official-runtime-smoke.yml`, `quality-gates.yml`)",
-            "- [ ] Validate updated `ort/plugin-lock.json` (`catalog-validate.yml`)",
-            "- [ ] Publish and promote the v2 catalog (`catalog-release-v2.yml`) only after smoke passes",
-        ])
-    elif changes["type"] == "model":
-        lines.extend([
-            "**Type:** Model-weight revision update",
-            f"**Model:** `{changes['model']}`",
-            f"**Old commit:** `{changes['old_commit'][:12]}`" if changes.get("old_commit") else "**Old commit:** n/a",
-            f"**New commit:** `{changes['new_commit'][:12]}`",
-            "",
-            "### Required coupled changes",
-            "",
-            "- [ ] Re-convert affected ONNX models (convert.yml)",
-            "- [ ] Verify export fidelity and runtime compatibility",
-            "- [ ] Compare candidate and stable runtime outputs",
-        ])
-    return "\n".join(lines) + "\n"
+# Re-exported for callers and tests that import it from this module.
+from dep_release_common import generate_candidate_summary  # noqa: E402,F401
 
 
 def main() -> int:

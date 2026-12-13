@@ -373,3 +373,38 @@ def test_detect_plugin_release_ignores_prereleases_and_yanked() -> None:
     assert latest["version"] == "0.6.0"
     cmp = dp.compare_with_lock(latest, lock)
     assert cmp["update_available"] is True
+
+
+def test_dep_release_common_semver_helpers() -> None:
+    import dep_release_common as common
+
+    assert common.parse_stable_semver("v1.31.1") == (1, 31, 1)
+    assert common.parse_stable_semver("1.100.0") == (1, 100, 0)
+    assert common.parse_stable_semver("plugin-ep-cuda/v0.3.0") is None
+    assert common.is_prerelease_tag("v1.32.0-rc1") is True
+    assert common.is_prerelease_tag("v1.32.0-architecture") is False
+
+
+def test_dep_release_common_semver_ordered_comparison() -> None:
+    import dep_release_common as common
+
+    assert common.compare_semver_ordered_lock("v1.100.0", "v1.31.1") is True
+    assert common.compare_semver_ordered_lock("v1.30.1", "v1.31.1") is False
+    assert common.compare_semver_ordered_lock("v1.31.1", "v1.31.1") is False
+    assert common.compare_semver_ordered_lock(
+        "v1.31.1", "v1.31.1", equal_version_changed=True
+    ) is True
+    assert common.compare_semver_ordered_lock("other", "v1.31.1") is True
+
+
+def test_dep_release_common_renders_candidate_summary() -> None:
+    import dep_release_common as common
+
+    summary = common.generate_candidate_summary({
+        "type": "model",
+        "model": "htdemucs",
+        "old_commit": "abc123",
+        "new_commit": "def456",
+    })
+    assert summary.startswith("## Dependency update candidate")
+    assert "Model-weight revision update" in summary
