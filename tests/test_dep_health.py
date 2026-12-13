@@ -416,3 +416,23 @@ def test_duplicate_candidates_keeps_distinct_plugin_versions_separate() -> None:
     with patch.object(h, "_github_get", return_value=branches):
         res = h.check_duplicate_candidates("fake-token")
     assert res["status"] == "clean"
+
+
+def test_main_table_driven_runner_reports_each_check_in_order() -> None:
+    """The health runner is table-driven and keeps a stable report shape."""
+    import check_dep_automation_health as h
+    import io
+
+    current = {"status": "current"}
+    output = io.StringIO()
+    with patch.object(h, "check_ort_lock_stale", return_value=current), \
+         patch.object(h, "check_plugin_lock_stale", return_value=current), \
+         patch.object(h, "check_model_lock_stale", return_value=current), \
+         patch.object(h, "check_workflow_recency", return_value=current), \
+         patch.object(h, "check_duplicate_candidates", return_value={"status": "clean"}), \
+         patch.object(sys, "argv", ["x", "--json"]), \
+         patch("sys.stdout", output):
+        assert h.main() == 0
+    assert list(json.loads(output.getvalue())) == [
+        "ort_lock", "plugin_lock", "model_lock", "workflow_recency", "duplicate_candidates"
+    ]

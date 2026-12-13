@@ -24,15 +24,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import plugin_package  # noqa: E402
+from dep_release_common import compare_semver_ordered_lock, parse_stable_semver  # noqa: E402
 
 LOCK_PATH = plugin_package.LOCK_PATH
 
 
 def _stable_version(version: str) -> tuple[int, int, int] | None:
-    try:
-        return plugin_package.parse_semver(version)
-    except ValueError:
-        return None
+    return parse_stable_semver(version)
 
 
 def _target_wheels_for_release(
@@ -107,21 +105,21 @@ def detect_latest_stable(lock: dict[str, Any] | None = None) -> dict[str, Any]:
 def compare_with_lock(latest: dict[str, Any], lock: dict[str, Any]) -> dict[str, Any]:
     lock_version = lock.get("package", {}).get("version", "")
     latest_version = latest["version"]
-    lock_tuple = _stable_version(lock_version)
-    latest_tuple = _stable_version(latest_version)
+    def equal_version_changed() -> bool:
+        return any(
+            latest["wheels"][t]["sha256"] != lock["targets"][t]["sha256"]
+            or latest["wheels"][t]["size"] != lock["targets"][t]["size"]
+            or latest["wheels"][t]["url"] != lock["targets"][t]["url"]
+            for t in lock["targets"]
+        )
 
-    if latest_tuple is not None and lock_tuple is not None:
-        if latest_tuple != lock_tuple:
-            update_available = latest_tuple > lock_tuple
-        else:
-            update_available = any(
-                latest["wheels"][t]["sha256"] != lock["targets"][t]["sha256"]
-                or latest["wheels"][t]["size"] != lock["targets"][t]["size"]
-                or latest["wheels"][t]["url"] != lock["targets"][t]["url"]
-                for t in lock["targets"]
-            )
-    else:
-        update_available = latest_version != lock_version
+    update_available = compare_semver_ordered_lock(
+        latest_version,
+        lock_version,
+        parse_version=_stable_version,
+        equal_version_changed=equal_version_changed,
+    )
+
 
     return {
         "plugin": plugin_package.PROVIDER,

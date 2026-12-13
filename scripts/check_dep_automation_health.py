@@ -242,72 +242,64 @@ def main() -> int:
     args = parser.parse_args()
 
     token = os.environ.get("GITHUB_TOKEN")
-
-    ort_check = check_ort_lock_stale(token)
-    plugin_check = check_plugin_lock_stale(token)
-    model_check = check_model_lock_stale(token)
-    workflow_check = check_workflow_recency(token, args.max_stale_days)
-    duplicate_check = check_duplicate_candidates(token)
-
-    results = {
-        "ort_lock": ort_check,
-        "plugin_lock": plugin_check,
-        "model_lock": model_check,
-        "workflow_recency": workflow_check,
-        "duplicate_candidates": duplicate_check,
-    }
+    check_runner = [
+        ("ort_lock", lambda: check_ort_lock_stale(token)),
+        ("plugin_lock", lambda: check_plugin_lock_stale(token)),
+        ("model_lock", lambda: check_model_lock_stale(token)),
+        ("workflow_recency", lambda: check_workflow_recency(token, args.max_stale_days)),
+        ("duplicate_candidates", lambda: check_duplicate_candidates(token)),
+    ]
+    results = {name: run() for name, run in check_runner}
 
     if args.json:
         print(json.dumps(results, indent=2))
     else:
+        ort_check = results["ort_lock"]
+        plugin_check = results["plugin_lock"]
+        workflow_check = results["workflow_recency"]
         print(f"ORT lock: {ort_check['status']} (lock={ort_check.get('lock_tag')}, latest={ort_check.get('latest_tag')})")
         print(f"Plugin lock: {plugin_check['status']} (lock={plugin_check.get('lock_version')}, latest={plugin_check.get('latest_version')})")
-        print(f"Model lock: {model_check['status']}")
+        print(f"Model lock: {results['model_lock']['status']}")
         print(f"Workflow recency: {workflow_check['status']} (age={workflow_check.get('age_days')}d)")
-        print(f"Duplicate candidates: {duplicate_check['status']}")
+        print(f"Duplicate candidates: {results['duplicate_candidates']['status']}")
 
-    # Determine exit code.
-    if any(r.get("status") == "api_error" for r in results.values()):
+    if any(result.get("status") == "api_error" for result in results.values()):
         if not args.json:
             print("ERROR: API failure detected", file=sys.stderr)
         return 3
-    if ort_check["status"] == "stale":
-        if not args.json:
-            print("STALE: ORT lock is behind latest stable release", file=sys.stderr)
-        return 1
-    if ort_check["status"] == "in_progress" and not args.json:
-        candidate = ort_check.get("candidate_pr") or {}
-        print(f"IN_PROGRESS: automatic update already tracked by PR #{candidate.get('number')} "
-              f"({candidate.get('branch')})")
-    if plugin_check["status"] == "stale":
-        if not args.json:
-            print("STALE: plugin lock is behind latest stable PyPI release", file=sys.stderr)
-        return 1
-    if plugin_check["status"] == "in_progress" and not args.json:
-        candidate = plugin_check.get("candidate_pr") or {}
-        print(f"IN_PROGRESS: plugin update already tracked by PR #{candidate.get('number')} "
-              f"({candidate.get('branch')})")
-    if model_check["status"] == "stale":
-        if not args.json:
-            print("STALE: model lock is behind the latest HuggingFace revision", file=sys.stderr)
-        return 1
-    if workflow_check["status"] == "stale":
-        if not args.json:
-            print("STALE: dep-detection workflow has not run recently", file=sys.stderr)
-        return 1
-    if workflow_check["status"] == "no_runs":
-        # The detection workflow has never run. This is NOT healthy — the
-        # automation is not functioning. Treat as automation failure (exit 2)
-        # so the health check cannot silently report "healthy" when no
-        # detection has ever happened.
-        if not args.json:
-            print("NO_RUNS: dep-detection workflow has never run — automation not functioning",
-                  file=sys.stderr)
-        return 2
-    if duplicate_check["status"] == "duplicates":
-        if not args.json:
-            print("DUPLICATES: duplicate candidate branches detected", file=sys.stderr)
-        return 2
+
+    stale_messages = {
+        "ort_lock": "STALE: ORT lock is behind latest stable release",
+        "plugin_lock": "STALE: plugin lock is behind latest stable PyPI release",
+        "model_lock": "STALE: model lock is behind the latest HuggingFace revision",
+        "workflow_recency": "STALE: dep-detection workflow has not run recently",
+    }
+    for check_name, message in stale_messages.items():
+        if results[check_name]["status"] == "stale":
+            if not args.json:
+                print(message, file=sys.stderr)
+            return 1
+
+    for check_name in ("ort_lock", "plugin_lock"):
+        check = results[check_name]
+        if check["status"] == "in_progress" and not args.json:
+            candidate = check.get("candidate_pr") or {}
+            label = "automatic update" if check_name == "ort_lock" else "plugin update"
+            print(f"IN_PROGRESS: {label} already tracked by PR #{candidate.get('number')} "
+                  f"({candidate.get('branch')})")
+
+    failure_messages = {
+        ("workflow_recency", "no_runs"): (
+            "NO_RUNS: dep-detection workflow has never run — automation not functioning"
+        ),
+        ("duplicate_candidates", "duplicates"): "DUPLICATES: duplicate candidate branches detected",
+    }
+    for (check_name, status), message in failure_messages.items():
+        if results[check_name]["status"] == status:
+            if not args.json:
+                print(message, file=sys.stderr)
+            return 2
+
     if not args.json:
         print("OK: automation healthy")
     return 0

@@ -37,8 +37,13 @@ LOCK_PATH = ROOT / "ort" / "source-lock.json"
 PACKAGE_ID = "microsoft.ml.onnxruntime"
 NUGET_FLAT = "https://api.nuget.org/v3-flatcontainer"
 GALLERY = "https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime"
-_STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+
+try:
+    from dep_release_common import compare_semver_ordered_lock, is_prerelease_tag, parse_stable_semver
+except ModuleNotFoundError:  # direct execution from outside the repo root
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from dep_release_common import compare_semver_ordered_lock, is_prerelease_tag, parse_stable_semver
 
 
 def _http_get(url: str) -> bytes:
@@ -75,33 +80,15 @@ def _nuspec_commit(version: str) -> str:
 
 
 def _is_prerelease(tag: str) -> bool:
-    """Filter prerelease tags: rc, alpha, beta, preview, dev, pre.
-
-    Matches prerelease markers only when they appear as a hyphen-delimited
-    segment or followed by digits (e.g. ``v1.28.0-rc1``, ``v1.28.0-alpha``).
-    This avoids false positives like ``v1.28.0-architecture`` matching ``rc``.
-    """
-    low = tag.lower()
-    # Match markers at a segment boundary: after '-' or at start, optionally
-    # followed by digits/dots/dashes (version suffix), before end or another
-    # segment boundary. This avoids false positives like ``v1.28.0-architecture``
-    # matching ``rc``.
-    pattern = r"(?:^|-)(?:rc|alpha|beta|preview|dev|pre)(?:[\d.-]|$)"
-    return re.search(pattern, low) is not None
+    """Filter prerelease tags: rc, alpha, beta, preview, dev, pre."""
+    return is_prerelease_tag(tag)
 
 
 def _stable_version(tag: str | None) -> tuple[int, int, int] | None:
-    """Parse a core ORT stable tag (``vX.Y.Z``) into a comparable tuple.
-
-    Returns ``None`` for prereleases, plugin tags (``plugin-ep-cuda/v0.3.0``)
-    and anything else that is not a plain ``vX.Y.Z`` release tag.
-    """
-    if not tag:
+    """Parse a core ORT stable tag (``vX.Y.Z``) into a comparable tuple."""
+    if not tag or not tag.startswith("v"):
         return None
-    m = _STABLE_TAG_RE.match(tag)
-    if m is None:
-        return None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    return parse_stable_semver(tag)
 
 
 def select_latest_stable(releases: list[dict[str, Any]]) -> dict[str, Any]:
@@ -156,16 +143,13 @@ def compare_with_lock(latest: dict[str, Any], lock: dict[str, Any]) -> dict[str,
     lock_upstream = lock.get("upstream", {})
     lock_tag = lock_upstream.get("tag")
     lock_sha = lock_upstream.get("commit_sha")
-    latest_version = _stable_version(latest["tag"])
-    lock_version = _stable_version(lock_tag)
-    if latest_version is not None and lock_version is not None:
-        if latest_version != lock_version:
-            update_available = latest_version > lock_version
-        else:
-            update_available = latest["commit_sha"] != lock_sha
-    else:
-        # Unparseable tags: fall back to exact identity comparison.
-        update_available = latest["tag"] != lock_tag or latest["commit_sha"] != lock_sha
+    update_available = compare_semver_ordered_lock(
+        latest["tag"],
+        lock_tag,
+        parse_version=_stable_version,
+        equal_version_changed=latest["commit_sha"] != lock_sha,
+        include_equal_change_on_fallback=True,
+    )
     return {
         "lock_tag": lock_tag,
         "lock_commit_sha": lock_sha,
