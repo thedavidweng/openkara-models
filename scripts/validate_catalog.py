@@ -80,6 +80,26 @@ def _detect_schema_version(doc: dict[str, Any]) -> str | None:
     return None
 
 
+#: Compiled validators (and their referencing registries) cached by
+#: ``(schema, is_v2)`` so repeated ``validate_document`` calls do not rebuild
+#: the registry and compiled validator per document.
+_VALIDATOR_CACHE: dict[tuple[str, bool], jsonschema.Draft202012Validator] = {}
+
+
+def _get_validator(schema: str, is_v2: bool) -> jsonschema.Draft202012Validator:
+    key = (schema, is_v2)
+    if key not in _VALIDATOR_CACHE:
+        schema_path = (
+            CATALOG_DIR / f"schema-{schema}-v2.json" if is_v2 else
+            RELEASE_SCHEMA_PATH if schema == "release" else CHANNEL_SCHEMA_PATH
+        )
+        schema_doc = _load_schema(schema_path)
+        v1_schema = _load_schema(RELEASE_SCHEMA_PATH)
+        registry = Registry().with_resource(v1_schema["$id"], Resource.from_contents(v1_schema))
+        _VALIDATOR_CACHE[key] = jsonschema.Draft202012Validator(schema_doc, registry=registry)
+    return _VALIDATOR_CACHE[key]
+
+
 def validate_document(
     doc: dict[str, Any],
     schema: str | None = None,
@@ -97,14 +117,7 @@ def validate_document(
         )
 
     is_v2 = doc.get("schema_version") == f"openkara.catalog/{schema}-v2"
-    schema_path = (
-        CATALOG_DIR / f"schema-{schema}-v2.json" if is_v2 else
-        RELEASE_SCHEMA_PATH if schema == "release" else CHANNEL_SCHEMA_PATH
-    )
-    schema_doc = _load_schema(schema_path)
-    v1_schema = _load_schema(RELEASE_SCHEMA_PATH)
-    registry = Registry().with_resource(v1_schema["$id"], Resource.from_contents(v1_schema))
-    validator = jsonschema.Draft202012Validator(schema_doc, registry=registry)
+    validator = _get_validator(schema, is_v2)
     schema_errors = sorted(
         # Render each jsonschema error as a compact "path: message" string.
         f"{'/'.join(str(p) for p in err.absolute_path) or '<root>'}: {err.message}"
@@ -222,7 +235,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Validate OpenKara catalog documents (schema + invariants)."
     )
-    parser.add_argument("path", nargs="?", type=Path, help="Catalog document to validate.")
+    parser.add_argument("path", nargs="*", type=Path, help="Catalog document(s) to validate.")
     parser.add_argument(
         "--schema",
         choices=["release", "channel"],
@@ -238,30 +251,35 @@ def main() -> int:
     if args.all_fixtures:
         return run_all_fixtures()
 
-    if args.path is None:
+    if not args.path:
         parser.error("provide a path or --all-fixtures")
 
-    path: Path = args.path.resolve()
-    if not path.is_file():
-        print(f"ERROR: file not found: {path}", file=sys.stderr)
-        return 1
+    failed = False
+    for raw_path in args.path:
+        path: Path = raw_path.resolve()
+        if not path.is_file():
+            print(f"ERROR: file not found: {path}", file=sys.stderr)
+            failed = True
+            continue
 
-    try:
-        doc = _load_json(path)
-    except json.JSONDecodeError as e:
-        print(f"ERROR: malformed JSON: {e.msg}", file=sys.stderr)
-        return 1
+        try:
+            doc = _load_json(path)
+        except json.JSONDecodeError as e:
+            print(f"ERROR: malformed JSON: {e.msg}", file=sys.stderr)
+            failed = True
+            continue
 
-    result = validate_document(doc, schema=args.schema)
-    if result.ok:
-        print(f"OK: {path}")
-        return 0
+        result = validate_document(doc, schema=args.schema)
+        if result.ok:
+            print(f"OK: {path}")
+            continue
 
-    for e in result.schema_errors:
-        print(f"SCHEMA ERROR: {e}", file=sys.stderr)
-    for e in result.invariant_errors:
-        print(f"INVARIANT ERROR: {e}", file=sys.stderr)
-    return 1
+        for e in result.schema_errors:
+            print(f"SCHEMA ERROR: {e}", file=sys.stderr)
+        for e in result.invariant_errors:
+            print(f"INVARIANT ERROR: {e}", file=sys.stderr)
+        failed = True
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

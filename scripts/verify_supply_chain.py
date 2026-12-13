@@ -28,14 +28,27 @@ SC_DIR = ROOT / "catalog" / "supply-chain"
 RELEASES_DIR = ROOT / "catalog" / "releases"
 
 
+#: ``(size, sha256)`` cached per local file path so shared files are hashed
+#: once across refs and across manifests in ``--all`` runs. Keys are the paths
+#: as constructed (``SC_DIR / release / fname`` is already absolute and
+#: consistent across refs); deliberately not ``resolve()``d, which would stat
+#: the filesystem per ref and cost more than the hashing it saves.
+_HASH_CACHE: dict[Path, tuple[int, str]] = {}
+
+
 def _sha256_file(path: Path) -> tuple[int, str]:
+    key = path
+    if key in _HASH_CACHE:
+        return _HASH_CACHE[key]
     h = hashlib.sha256()
     size = 0
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
             size += len(chunk)
-    return size, h.hexdigest()
+    result = (size, h.hexdigest())
+    _HASH_CACHE[key] = result
+    return result
 
 
 def _verify_ref(ref: dict[str, Any], release_id: str, errors: list[str]) -> None:

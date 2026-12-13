@@ -209,6 +209,64 @@ class InvariantTests(unittest.TestCase):
         self.assertIn("missing_compatibility_edge", codes)
 
 
+class ValidatorCacheTests(unittest.TestCase):
+    def test_validator_cached_by_schema_and_version(self):
+        import validate_catalog
+
+        validate_catalog._VALIDATOR_CACHE.clear()
+        validate_document(_valid_release())
+        validate_document(_valid_release())
+        self.assertEqual(len(validate_catalog._VALIDATOR_CACHE), 1)
+        validate_document(_valid_channel())
+        self.assertEqual(len(validate_catalog._VALIDATOR_CACHE), 2)
+        v1 = validate_catalog._get_validator("release", False)
+        self.assertIs(v1, validate_catalog._get_validator("release", False))
+        self.assertIsNot(v1, validate_catalog._get_validator("release", True))
+
+    def test_results_identical_with_warm_cache(self):
+        import validate_catalog
+
+        doc = _valid_release()
+        validate_catalog._VALIDATOR_CACHE.clear()
+        cold = validate_document(doc)
+        warm = validate_document(doc)
+        self.assertEqual(cold.schema_errors, warm.schema_errors)
+        self.assertEqual([str(e) for e in cold.invariant_errors], [str(e) for e in warm.invariant_errors])
+
+
+class MultiPathCliTests(unittest.TestCase):
+    def _run_cli(self, *paths: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "validate_catalog.py"), *paths],
+            capture_output=True,
+            text=True,
+            cwd=str(ROOT_DIR),
+        )
+
+    def test_single_path_still_works(self):
+        r = self._run_cli(str(VALID / "release-minimal.json"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("OK:", r.stdout)
+
+    def test_multiple_valid_paths_pass(self):
+        r = self._run_cli(str(VALID / "release-minimal.json"), str(VALID / "channel-stable.json"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.count("OK:"), 2)
+
+    def test_any_failure_yields_nonzero(self):
+        invalid = next(p for p in sorted(INVALID.glob("*.json")) if not p.name.endswith(".expected.json"))
+        r = self._run_cli(str(VALID / "release-minimal.json"), str(invalid))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("OK:", r.stdout)
+        self.assertIn("ERROR", r.stderr)
+
+    def test_missing_file_yields_nonzero_and_continues(self):
+        r = self._run_cli("does-not-exist.json", str(VALID / "release-minimal.json"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("file not found", r.stderr)
+        self.assertIn("OK:", r.stdout)
+
+
 class GenerationMonotonicityTests(unittest.TestCase):
     def _rel(self, release_id: str, generation: int) -> dict:
         doc = _valid_release()
