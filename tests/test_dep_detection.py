@@ -408,3 +408,9 @@ def test_dep_release_common_renders_candidate_summary() -> None:
     })
     assert summary.startswith("## Dependency update candidate")
     assert "Model-weight revision update" in summary
+
+
+def test_dep_detection_watches_shared_release_helper() -> None:
+    workflow = (ROOT / ".github/workflows/dep-detection.yml").read_text()
+    assert "dep_release_common" in workflow
+    assert "compileall -q scripts/dep_release_common.py" in workflow
