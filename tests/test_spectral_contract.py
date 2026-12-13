@@ -30,6 +30,34 @@ def test_contract_constants() -> None:
     assert sr.EDGE_INVALID_SAMPLES == 4096
 
 
+def test_periodic_hann_is_cached_readonly() -> None:
+    """The window is cached across calls and protected against mutation."""
+    w1 = sr.periodic_hann()
+    w2 = sr.periodic_hann()
+    assert w1 is w2
+    assert not w1.flags.writeable
+
+
+def test_spec_matches_naive_dft_at_tolerance() -> None:
+    """The FFT fast path agrees with the dense DFT definition it replaces."""
+    rng = np.random.default_rng(11)
+    x = (rng.standard_normal((1, 1, 8192)) * 0.1).astype(np.float32)
+    n_fft, hop = sr.N_FFT, sr.HOP
+    window = sr.periodic_hann()
+    spec = sr.stft(x)
+    xp = np.pad(x.astype(np.float64), [(0, 0), (0, 0), (n_fft // 2, n_fft // 2)], mode="reflect")
+
+    k = np.arange(n_fft // 2 + 1)[:, None]
+    n = np.arange(n_fft)[None, :]
+    ang = 2.0 * np.pi * k * n / n_fft
+    frames = np.lib.stride_tricks.sliding_window_view(xp, n_fft, axis=-1)[..., ::hop, :]
+    ref = frames[0, 0, 5] * window
+    dense_re = ref @ np.cos(ang).T / np.sqrt(n_fft)
+    dense_im = ref @ (-np.sin(ang)).T / np.sqrt(n_fft)
+    np.testing.assert_allclose(spec[0, 0, :, 5, 0], dense_re, atol=1e-9)
+    np.testing.assert_allclose(spec[0, 0, :, 5, 1], dense_im, atol=1e-9)
+
+
 def test_periodic_hann_is_torch_convention() -> None:
     """Periodic Hann: w[0] == 0, w[N/2] == 1, and w has no symmetric peak
     duplication (w[1] != w[N-1] would fail for the symmetric variant of

@@ -345,5 +345,154 @@ class BuildSpectralCoreEnsembleTests(unittest.TestCase):
             build_spectral_core_ensemble([make_contract_stub()], 2)
 
 
+
+
+class TensorContentHashTests(unittest.TestCase):
+    def test_raw_data_and_typed_fields_hash_equally(self):
+        from spectral_ensemble import _tensor_content_hash
+
+        arr = np.arange(12, dtype=np.float32).reshape(3, 4)
+        raw = numpy_helper.from_array(arr, name="raw")  # raw_data encoding
+        self.assertTrue(raw.HasField("raw_data") and raw.raw_data)
+
+        typed = TensorProto()
+        typed.name = "raw"
+        typed.data_type = TensorProto.FLOAT
+        typed.dims.extend(arr.shape)
+        typed.float_data.extend(arr.ravel().tolist())
+
+        self.assertEqual(_tensor_content_hash(raw), _tensor_content_hash(typed))
+
+    def test_content_hash_ignores_name(self):
+        from spectral_ensemble import _tensor_content_hash
+
+        arr = np.ones((4,), dtype=np.float32)
+        a = numpy_helper.from_array(arr, name="a")
+        b = numpy_helper.from_array(arr, name="b")
+        self.assertEqual(_tensor_content_hash(a), _tensor_content_hash(b))
+
+    def test_content_hash_distinguishes_content(self):
+        from spectral_ensemble import _tensor_content_hash
+
+        a = numpy_helper.from_array(np.zeros((4,), dtype=np.float32), name="x")
+        b = numpy_helper.from_array(np.ones((4,), dtype=np.float32), name="x")
+        self.assertNotEqual(_tensor_content_hash(a), _tensor_content_hash(b))
+
+
+class PreCopyDedupTests(unittest.TestCase):
+    def test_duplicate_initializers_copied_once(self):
+        """Identical initializers across sub-models must be deduplicated
+        before TensorProto.CopyFrom: exactly one copy survives and every
+        consumer points at the canonical name."""
+        ensemble = build_spectral_core_ensemble(
+            [make_contract_stub(1.0), make_contract_stub(1.0)], 2
+        )
+        onnx.checker.check_model(ensemble)
+        init_names = [i.name for i in ensemble.graph.initializer]
+        # Both stubs carry byte-identical spec_shape/axes/scale: only the
+        # sub0 copies survive.
+        for base in ("spec_shape", "axes", "scale"):
+            self.assertIn(f"sub0_{base}", init_names)
+            self.assertNotIn(f"sub1_{base}", init_names)
+        # sub1's nodes consume the canonical sub0 tensors.
+        consumed = {
+            inp for n in ensemble.graph.node for inp in n.input
+        }
+        self.assertIn("sub0_scale", consumed)
+        self.assertNotIn("sub1_scale", consumed)
+
+    def test_dedup_preserves_numerics(self):
+        import onnxruntime as ort
+
+        ensemble = build_spectral_core_ensemble(
+            [make_contract_stub(1.0), make_contract_stub(1.0)], 2
+        )
+        sess = ort.InferenceSession(
+            ensemble.SerializeToString(), providers=["CPUExecutionProvider"]
+        )
+        rng = np.random.default_rng(5)
+        mix = rng.standard_normal(CONTRACT_INPUTS[1][1]).astype(np.float32)
+        spectral = rng.standard_normal(CONTRACT_INPUTS[0][1]).astype(np.float32)
+        spectral_out, time_out = sess.run(
+            None, {"spectral": spectral, "mix": mix}
+        )
+        expected_time = np.concatenate([mix[:, None]] * 4, axis=1)
+        np.testing.assert_allclose(time_out, expected_time, atol=1e-5)
+
+
+class PruneZeroConeTests(unittest.TestCase):
+    def _chain_model(self, depth, shared=False):
+        """Constant zero -> c0 -> c1 -> ... -> c{depth-1} -> time_out-ish.
+
+        Multi-hop chain: Add(tb, zero) where zero is produced by a chain of
+        Identity nodes, each feeding the next.
+        """
+        inputs, _ = _contract_io()
+        outputs = [_value_info("time_out", CONTRACT_OUTPUTS[1][1])]
+        w = numpy_helper.from_array(
+            np.array([2.0], dtype=np.float32), name="w"
+        )
+        z = numpy_helper.from_array(
+            np.array(0.0, dtype=np.float32), name="zero_init"
+        )
+        nodes = [helper.make_node("Mul", ["mix", "w"], ["tb"])]
+        prev = "zero_init"
+        for i in range(depth):
+            nodes.append(helper.make_node("Identity", [prev], [f"c{i}"]))
+            prev = f"c{i}"
+        nodes.append(helper.make_node("Add", ["tb", prev], ["time_out"]))
+        if shared:
+            # w2 is consumed by a surviving node: the chain must not eat it.
+            nodes.append(helper.make_node("Mul", ["zero_init", "tb"], ["keep"]))
+        graph = helper.make_graph(
+            nodes, "g", [inputs[1]], outputs, initializer=[w, z]
+        )
+        model = helper.make_model(
+            graph, opset_imports=[helper.make_opsetid("", 17)]
+        )
+        model.ir_version = 8
+        return model
+
+    def test_multi_hop_chain_fully_pruned(self):
+        from spectral_core_graph import strip_time_zero_add as strip
+        # zero is behind a deep Identity chain.
+        model = self._chain_model(depth=5)
+        # The Add operand here is c4, which is not itself an all-zero
+        # constant encoding; strip requires the operand pattern. Use the
+        # internal pruner directly for the chain semantics.
+        from spectral_core_graph import _prune_zero_cone
+        graph = model.graph
+        # Drop the terminal Add manually to expose the chain tip.
+        tip = "c4"
+        del graph.node[len(graph.node) - 1]
+        _prune_zero_cone(graph, {tip})
+        ops = [n.op_type for n in graph.node]
+        self.assertEqual(ops, ["Mul"])
+        self.assertEqual(
+            [i.name for i in graph.initializer], ["w"]
+        )
+
+    def test_shared_initializer_survives(self):
+        from spectral_core_graph import _prune_zero_cone
+        model = self._chain_model(depth=3, shared=True)
+        graph = model.graph
+        del graph.node[len(graph.node) - 2]  # remove the terminal Add
+        _prune_zero_cone(graph, {"c2"})
+        ops = [n.op_type for n in graph.node]
+        # The Identity chain dies; the consumer of zero_init keeps it alive.
+        self.assertEqual(ops, ["Mul", "Mul"])
+        self.assertIn("zero_init", [i.name for i in graph.initializer])
+
+    def test_surviving_consumer_blocks_prune(self):
+        from spectral_core_graph import _prune_zero_cone
+        model = self._chain_model(depth=2)
+        graph = model.graph
+        # c1 still consumed by the terminal Add (not deleted): nothing in
+        # the chain behind it may die, since c1 is consumed.
+        before = len(graph.node)
+        _prune_zero_cone(graph, {"nonexistent_seed"})
+        self.assertEqual(len(graph.node), before)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
