@@ -189,6 +189,19 @@ class HashCacheTests(unittest.TestCase):
         cached = verify_supply_chain._sha256_file(target)
         self.assertEqual(uncached, cached)
 
+    def test_modified_file_is_rehashed(self):
+        import verify_supply_chain
+
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "f.bin"
+            target.write_bytes(b"original")
+            verify_supply_chain._HASH_CACHE.clear()
+            first = verify_supply_chain._sha256_file(target)
+            target.write_bytes(b"modified-content")
+            second = verify_supply_chain._sha256_file(target)
+        self.assertNotEqual(first, second)
+        self.assertEqual(second[0], len(b"modified-content"))
+
 
 class FreshnessTests(unittest.TestCase):
     def test_supply_chain_files_match_generator(self):

@@ -32,14 +32,18 @@ RELEASES_DIR = ROOT / "catalog" / "releases"
 #: once across refs and across manifests in ``--all`` runs. Keys are the paths
 #: as constructed (``SC_DIR / release / fname`` is already absolute and
 #: consistent across refs); deliberately not ``resolve()``d, which would stat
-#: the filesystem per ref and cost more than the hashing it saves.
-_HASH_CACHE: dict[Path, tuple[int, str]] = {}
+#: every path component per ref and cost more than the hashing it saves.
+#: Entries are validated by ``(size, mtime_ns)`` so a file modified after being
+#: hashed in the same process is re-hashed instead of served stale.
+_HASH_CACHE: dict[Path, tuple[tuple[int, int], tuple[int, str]]] = {}
 
 
 def _sha256_file(path: Path) -> tuple[int, str]:
-    key = path
-    if key in _HASH_CACHE:
-        return _HASH_CACHE[key]
+    stat = path.stat()
+    stamp = (stat.st_size, stat.st_mtime_ns)
+    cached = _HASH_CACHE.get(path)
+    if cached is not None and cached[0] == stamp:
+        return cached[1]
     h = hashlib.sha256()
     size = 0
     with path.open("rb") as fh:
@@ -47,7 +51,7 @@ def _sha256_file(path: Path) -> tuple[int, str]:
             h.update(chunk)
             size += len(chunk)
     result = (size, h.hexdigest())
-    _HASH_CACHE[key] = result
+    _HASH_CACHE[path] = (stamp, result)
     return result
 
 
