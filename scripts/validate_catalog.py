@@ -246,7 +246,9 @@ def main() -> int:
         action="store_true",
         help="Validate every fixture under catalog/fixtures/.",
     )
-    args = parser.parse_args()
+    # parse_intermixed_args so options may sit between positional paths
+    # (plain parse_args rejects a second path after an option as unrecognized).
+    args = parser.parse_intermixed_args()
 
     if args.all_fixtures:
         return run_all_fixtures()
@@ -266,6 +268,14 @@ def main() -> int:
             doc = _load_json(path)
         except json.JSONDecodeError as e:
             print(f"ERROR: malformed JSON: {e.msg}", file=sys.stderr)
+            failed = True
+            continue
+        except (UnicodeDecodeError, OSError) as e:
+            print(f"ERROR: cannot read {path}: {e}", file=sys.stderr)
+            failed = True
+            continue
+        if not isinstance(doc, dict):
+            print(f"ERROR: {path}: top-level JSON value is not an object", file=sys.stderr)
             failed = True
             continue
 

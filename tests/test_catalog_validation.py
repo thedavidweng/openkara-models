@@ -266,6 +266,32 @@ class MultiPathCliTests(unittest.TestCase):
         self.assertIn("file not found", r.stderr)
         self.assertIn("OK:", r.stdout)
 
+    def test_options_may_interleave_with_paths(self):
+        r = self._run_cli(str(VALID / "release-minimal.json"), "--schema", "release", str(VALID / "release-minimal.json"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.count("OK:"), 2)
+
+    def test_non_object_json_rejected_without_aborting_batch(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "array.json"
+            bad.write_text("[1, 2, 3]")
+            r = self._run_cli(str(bad), str(VALID / "release-minimal.json"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not an object", r.stderr)
+        self.assertIn("OK:", r.stdout)
+
+    def test_invalid_utf8_rejected_without_aborting_batch(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "binary.json"
+            bad.write_bytes(b"\xff\xfe{}")
+            r = self._run_cli(str(bad), str(VALID / "release-minimal.json"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("OK:", r.stdout)
+
 
 class GenerationMonotonicityTests(unittest.TestCase):
     def _rel(self, release_id: str, generation: int) -> dict:
