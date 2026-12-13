@@ -20,11 +20,10 @@ Contract: docs/spectral-core-contract.md (``openkara.spectral-contract/v1``).
 
 from __future__ import annotations
 
-import hashlib
+from collections import Counter, deque
 
-import numpy as np
 import onnx
-from onnx import TensorProto, helper, numpy_helper, shape_inference
+from onnx import TensorProto, helper, numpy_helper
 
 SPECTRAL_CONTRACT_VERSION = "openkara.spectral-contract/v1"
 SPECTRAL_CONTRACT_METADATA = "openkara.spectral_contract"
@@ -127,29 +126,64 @@ def _operand_is_all_zero(graph, name):
 def _prune_zero_cone(graph, seeds):
     """Remove the now-dead constant chain behind the stripped zero operand.
 
-    Bottom-up fixpoint restricted to the ancestor cone of ``seeds``: a node
+    Bottom-up sweep restricted to the ancestor cone of ``seeds``: a node
     or initializer is removed only if it is (transitively) behind a seed and
     no surviving node consumes it. Shared constants with remaining consumers
     are kept.
+
+    Single-pass worklist algorithm, O(nodes + edges): consumer counts are
+    computed once and decremented as nodes die; a tensor whose count drops
+    to zero kills its producer, which re-queues its own inputs.
     """
-    seeds = set(seeds)
-    changed = True
-    while changed:
-        changed = False
-        consumed = {name for node in graph.node for name in node.input if name}
-        consumed |= {vi.name for vi in graph.output}
-        for idx in reversed(range(len(graph.initializer))):
-            init = graph.initializer[idx]
-            if init.name in seeds and init.name not in consumed:
-                del graph.initializer[idx]
-                changed = True
-        for idx in reversed(range(len(graph.node))):
-            node = graph.node[idx]
-            if any(o in seeds for o in node.output) and \
-                    not any(o in consumed for o in node.output):
-                seeds.update(n for n in node.input if n)
-                del graph.node[idx]
-                changed = True
+    counts: Counter[str] = Counter()
+    producers: dict[str, int] = {}
+    for idx, node in enumerate(graph.node):
+        for name in node.input:
+            if name:
+                counts[name] += 1
+        for out in node.output:
+            if out:
+                producers[out] = idx
+    for vi in graph.output:
+        counts[vi.name] += 1
+
+    init_names = {init.name for init in graph.initializer}
+    in_cone = set(seeds)
+    dead_nodes: set[int] = set()
+    dead_inits: set[str] = set()
+    queue = deque(seeds)
+    while queue:
+        tensor = queue.popleft()
+        if counts.get(tensor, 0) > 0:
+            continue
+        if tensor in init_names and tensor not in dead_inits:
+            dead_inits.add(tensor)
+        idx = producers.get(tensor)
+        if idx is None or idx in dead_nodes:
+            continue
+        node = graph.node[idx]
+        # The original fixpoint only kills nodes inside the cone whose
+        # outputs are all unconsumed; reaching the producer through an
+        # in-cone output satisfies the first half.
+        if any(counts.get(out, 0) > 0 for out in node.output if out):
+            continue
+        dead_nodes.add(idx)
+        for inp in node.input:
+            if not inp:
+                continue
+            counts[inp] -= 1
+            if inp not in in_cone:
+                in_cone.add(inp)
+            queue.append(inp)
+
+    if dead_nodes:
+        nodes = [n for idx, n in enumerate(graph.node) if idx not in dead_nodes]
+        del graph.node[:]
+        graph.node.extend(nodes)
+    if dead_inits:
+        inits = [i for i in graph.initializer if i.name not in dead_inits]
+        del graph.initializer[:]
+        graph.initializer.extend(inits)
 
 
 def strip_time_zero_add(model: onnx.ModelProto) -> onnx.ModelProto:
@@ -282,141 +316,12 @@ def assert_spectral_core_metadata(model: onnx.ModelProto) -> None:
         )
 
 
-def _tensor_content_hash(init: TensorProto) -> str:
-    """Stable hash of tensor data + shape + dtype, excluding the name field."""
-    arr = numpy_helper.to_array(init)
-    h = hashlib.sha256()
-    h.update(str(arr.dtype).encode())
-    h.update(np.array(arr.shape, dtype=np.int64).tobytes())
-    h.update(np.ascontiguousarray(arr).tobytes())
-    return h.hexdigest()
 
 
-def _deduplicate_initializers(nodes, initializers):
-    """Collapse identical initializers to a single shared copy.
-
-    Returns (nodes_with_renamed_inputs, deduped_initializers).
-    """
-    canonical: dict[str, str] = {}   # content_hash -> canonical name
-    rename: dict[str, str] = {}      # old name -> canonical name
-
-    for init in initializers:
-        ch = _tensor_content_hash(init)
-        if ch in canonical:
-            rename[init.name] = canonical[ch]
-        else:
-            canonical[ch] = init.name
-
-    for node in nodes:
-        for i, inp in enumerate(node.input):
-            if inp in rename:
-                node.input[i] = rename[inp]
-
-    deduped = [init for init in initializers if init.name not in rename]
-    return nodes, deduped
-
-
-def build_spectral_core_ensemble(sub_models, n_models,
-                                 graph_name="htdemucs_ft_spectral_core_ensemble"):
-    """Merge spectral-core sub-models into one averaging ensemble graph.
-
-    The contract inputs are fed to every sub-model unchanged, each contract
-    output is averaged across sub-models via Sum + Mul (no stacked
-    intermediate), all other tensors are namespaced per sub-model, and
-    identical initializers are deduplicated. Averaging the pre-ISTFT and
-    time-branch tensors is exactly the waveform average by linearity of the
-    ISTFT and the final crop.
-    """
-    if len(sub_models) != n_models:
-        raise ValueError(f"expected {n_models} sub-models, got {len(sub_models)}")
-
-    input_names = {name for name, _ in CONTRACT_INPUTS}
-    output_names = [name for name, _ in CONTRACT_OUTPUTS]
-
-    ref = sub_models[0]
-    for i, m in enumerate(sub_models):
-        actual_in = [vi.name for vi in m.graph.input]
-        actual_out = [vi.name for vi in m.graph.output]
-        if actual_in != [n for n, _ in CONTRACT_INPUTS] or \
-                actual_out != output_names:
-            raise SpectralCoreContractError(
-                f"sub-model {i} interface ({actual_in} -> {actual_out}) does "
-                "not match the spectral-core contract"
-            )
-
-    all_initializers = []
-    all_nodes = []
-    # output name -> list of per-sub prefixed tensor names
-    sub_outputs = {name: [] for name in output_names}
-
-    for i, m in enumerate(sub_models):
-        prefix = f"sub{i}_"
-
-        def rename(name):
-            if not name:
-                return ""
-            if name in input_names:
-                return name
-            return prefix + name
-
-        for init in m.graph.initializer:
-            new_init = TensorProto()
-            new_init.CopyFrom(init)
-            new_init.name = rename(init.name)
-            all_initializers.append(new_init)
-
-        for node in m.graph.node:
-            new_node = helper.make_node(
-                node.op_type,
-                inputs=[rename(n) for n in node.input],
-                outputs=[rename(n) for n in node.output],
-                name=prefix + node.name if node.name else "",
-                domain=node.domain,
-            )
-            for attr in node.attribute:
-                new_node.attribute.append(attr)
-            all_nodes.append(new_node)
-
-        for name in output_names:
-            sub_outputs[name].append(prefix + name)
-
-    scale = numpy_helper.from_array(
-        np.array([1.0 / n_models], dtype=np.float32), name="ensemble_scale"
-    )
-    all_initializers.append(scale)
-
-    for name in output_names:
-        all_nodes.append(helper.make_node(
-            "Sum",
-            inputs=sub_outputs[name],
-            outputs=[f"ensemble_sum_{name}"],
-        ))
-        all_nodes.append(helper.make_node(
-            "Mul",
-            inputs=[f"ensemble_sum_{name}", "ensemble_scale"],
-            outputs=[name],
-        ))
-
-    all_nodes, all_initializers = _deduplicate_initializers(
-        all_nodes, all_initializers
-    )
-
-    def value_info(name, shape):
-        return helper.make_tensor_value_info(name, TensorProto.FLOAT, list(shape))
-
-    graph = helper.make_graph(
-        all_nodes,
-        graph_name,
-        [value_info(n, s) for n, s in CONTRACT_INPUTS],
-        [value_info(n, s) for n, s in CONTRACT_OUTPUTS],
-        initializer=all_initializers,
-    )
-
-    opset_imports = [
-        helper.make_opsetid(op.domain, op.version) for op in ref.opset_import
-    ]
-    ensemble_model = helper.make_model(graph, opset_imports=opset_imports)
-    ensemble_model.ir_version = ref.ir_version
-
-    ensemble_model = shape_inference.infer_shapes(ensemble_model)
-    return ensemble_model
+# Re-exported for backwards compatibility; the implementation lives in
+# scripts/spectral_ensemble.py (extracted per the ensemble deep-module split).
+from spectral_ensemble import (  # noqa: E402,F401
+    _deduplicate_initializers,
+    _tensor_content_hash,
+    build_spectral_core_ensemble,
+)

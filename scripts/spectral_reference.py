@@ -30,6 +30,7 @@ Self-check::
 
 from __future__ import annotations
 
+import functools
 import sys
 
 import numpy as np
@@ -42,28 +43,26 @@ ENVELOPE_CLAMP = 1e-8
 OUTER_PAD = HOP // 2 * 3         # 1536
 
 
+@functools.lru_cache(maxsize=None)
 def periodic_hann(n_fft: int = N_FFT) -> np.ndarray:
     """torch.hann_window default: periodic Hann, sin^2(pi*n/N)."""
     n = np.arange(n_fft, dtype=np.float64)
-    return (np.sin(np.pi * n / n_fft) ** 2).astype(np.float64)
+    arr = (np.sin(np.pi * n / n_fft) ** 2).astype(np.float64)
+    arr.flags.writeable = False
+    return arr
 
 
-def _dft_filters(n_fft: int = N_FFT) -> tuple[np.ndarray, np.ndarray]:
-    """Forward one-sided DFT filters: cos and -sin (e^{-i 2 pi k n / N})."""
-    k = np.arange(n_fft // 2 + 1, dtype=np.float64)[:, None]
-    n = np.arange(n_fft, dtype=np.float64)[None, :]
-    ang = 2.0 * np.pi * k * n / n_fft
-    return np.cos(ang), -np.sin(ang)
-
-
-def _idft_filters(n_fft: int = N_FFT) -> tuple[np.ndarray, np.ndarray]:
-    """Inverse one-sided DFT filters with hermitian doubling on interior bins."""
-    k = np.arange(n_fft // 2 + 1, dtype=np.float64)[:, None]
-    n = np.arange(n_fft, dtype=np.float64)[None, :]
-    ang = 2.0 * np.pi * k * n / n_fft
-    scale = np.ones((n_fft // 2 + 1, 1))
-    scale[1:-1] = 2.0
-    return np.cos(ang) * scale, np.sin(ang) * scale
+@functools.lru_cache(maxsize=None)
+def _overlap_add_envelope(n_frames: int) -> np.ndarray:
+    """Window-squared overlap-add envelope for ``n_frames`` frames."""
+    window = periodic_hann()
+    wsq = window * window
+    out_len = N_FFT + HOP * (n_frames - 1)
+    envelope = np.zeros(out_len, dtype=np.float64)
+    for t in range(n_frames):
+        envelope[t * HOP: t * HOP + N_FFT] += wsq
+    envelope.flags.writeable = False
+    return envelope
 
 
 def _reflect_pad_1d(x: np.ndarray, left: int, right: int) -> np.ndarray:
@@ -80,15 +79,13 @@ def stft(x: np.ndarray) -> np.ndarray:
     frames = 1 + samples // HOP.
     """
     window = periodic_hann()
-    cosf, sinf = _dft_filters()
     norm = 1.0 / np.sqrt(N_FFT)
     xp = _reflect_pad_1d(x.astype(np.float64), N_FFT // 2, N_FFT // 2)
     n_frames = 1 + (xp.shape[-1] - N_FFT) // HOP
     frames = np.lib.stride_tricks.sliding_window_view(xp, N_FFT, axis=-1)[..., ::HOP, :]
     frames = frames[..., :n_frames, :] * window
-    real = frames @ cosf.T * norm
-    imag = frames @ sinf.T * norm
-    return np.stack([np.moveaxis(real, -1, -2), np.moveaxis(imag, -1, -2)], axis=-1)
+    z = np.fft.rfft(frames, n=N_FFT, axis=-1) * norm
+    return np.stack([np.moveaxis(z.real, -1, -2), np.moveaxis(z.imag, -1, -2)], axis=-1)
 
 
 def istft(spec: np.ndarray, length: int) -> np.ndarray:
@@ -99,21 +96,19 @@ def istft(spec: np.ndarray, length: int) -> np.ndarray:
     N_FFT/2, then crop to ``length`` samples.
     """
     window = periodic_hann()
-    cosf, sinf = _idft_filters()
     norm = 1.0 / np.sqrt(N_FFT)
     real = np.moveaxis(spec[..., 0], -1, -2).astype(np.float64)  # [..., frames, bins]
     imag = np.moveaxis(spec[..., 1], -1, -2).astype(np.float64)
-    # Per-frame time signal: (cos^T real - sin^T imag), windowed + normalized.
-    frames_td = (real @ cosf - imag @ sinf) * (window * norm)
+    # Per-frame time signal: inverse one-sided DFT (hermitian doubling is
+    # built into irfft, which also carries the 1/N normalization), windowed.
+    frames_td = np.fft.irfft(real + 1j * imag, n=N_FFT, axis=-1) * (N_FFT * window * norm)
     n_frames = frames_td.shape[-2]
     out_len = N_FFT + HOP * (n_frames - 1)
     lead = frames_td.shape[:-2]
     signal = np.zeros(lead + (out_len,), dtype=np.float64)
-    envelope = np.zeros(out_len, dtype=np.float64)
-    wsq = window * window
     for t in range(n_frames):
         signal[..., t * HOP: t * HOP + N_FFT] += frames_td[..., t, :]
-        envelope[t * HOP: t * HOP + N_FFT] += wsq
+    envelope = _overlap_add_envelope(n_frames)
     signal = signal / np.maximum(envelope, ENVELOPE_CLAMP)
     signal = signal[..., N_FFT // 2:]
     return signal[..., :length]
