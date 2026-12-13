@@ -149,6 +149,60 @@ class VerifySupplyChainTests(unittest.TestCase):
             notice.write_bytes(original)
 
 
+class HashCacheTests(unittest.TestCase):
+    def test_shared_file_hashed_once(self):
+        import verify_supply_chain
+
+        verify_supply_chain._HASH_CACHE.clear()
+        calls = []
+        real_open = Path.open
+
+        def counting_open(self, *args, **kwargs):
+            if kwargs.get("mode") == "rb" or (args and args[0] == "rb"):
+                calls.append(self)
+            return real_open(self, *args, **kwargs)
+
+        with patch.object(Path, "open", counting_open):
+            self.assertEqual(verify_supply_chain.verify_manifest(RELEASE), [])
+        # LICENSE/NOTICE/sbom/provenance are shared between the release-level
+        # block and every artifact, but each local file is read only once.
+        resolved = [p.resolve() for p in calls]
+        self.assertEqual(len(resolved), len(set(resolved)), "a file was hashed more than once")
+        self.assertTrue(resolved, "no files were hashed")
+
+    def test_cache_reused_across_manifests(self):
+        import verify_supply_chain
+
+        verify_supply_chain._HASH_CACHE.clear()
+        paths = sorted((ROOT_DIR / "catalog" / "releases").glob("*.json"))[:2]
+        verify_supply_chain.verify_manifest(paths[0])
+        size_after_first = len(verify_supply_chain._HASH_CACHE)
+        verify_supply_chain.verify_manifest(paths[1])
+        self.assertGreaterEqual(len(verify_supply_chain._HASH_CACHE), size_after_first)
+
+    def test_cached_result_matches_uncached(self):
+        import verify_supply_chain
+
+        target = SC_DIR / "LICENSE"
+        verify_supply_chain._HASH_CACHE.clear()
+        uncached = verify_supply_chain._sha256_file(target)
+        cached = verify_supply_chain._sha256_file(target)
+        self.assertEqual(uncached, cached)
+
+    def test_modified_file_is_rehashed(self):
+        import verify_supply_chain
+
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "f.bin"
+            target.write_bytes(b"original")
+            verify_supply_chain._HASH_CACHE.clear()
+            first = verify_supply_chain._sha256_file(target)
+            target.write_bytes(b"modified-content")
+            second = verify_supply_chain._sha256_file(target)
+        self.assertNotEqual(first, second)
+        self.assertEqual(second[0], len(b"modified-content"))
+
+
 class FreshnessTests(unittest.TestCase):
     def test_supply_chain_files_match_generator(self):
         """Every historical spec must reproduce its published bytes."""
