@@ -2,7 +2,7 @@
 python = "3.11.18"
 uv = "0.13.10"
 hk = "2.11.0"
-"aqua:jdx/jactionlint" = "2.6.0"
+"github:jdx/arbitre" = "3.1.0"
 zizmor = "1.31.1"
 
 [hooks]
@@ -38,7 +38,7 @@ uv run --python 3.11 --with pytest --with jsonschema --with numpy python -m pyte
 
 [tasks.lint-workflows]
 run = """
-jactionlint --profile default .github/workflows/*.yml
+arbitre --profile default .github/workflows/*.yml
 zizmor --no-online-audits .github/workflows
 """
 
