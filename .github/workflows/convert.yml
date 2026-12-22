@@ -233,7 +233,7 @@ jobs:
       - name: Create Release
         # v3.0.3 retained for coordinated uploads/release metadata; no shell execution.
         # v3.0.3; required create/update release semantics.
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.4 # zizmor: ignore[superfluous-actions]
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.4 # zizmor: ignore[superfluous-actions]
         with:
           files: |
             models/${{ needs.detect-model.outputs.artifact }}
@@ -368,7 +368,7 @@ jobs:
       - name: Create Release
         # v3.0.3 retained for coordinated uploads/release metadata; no shell execution.
         # v3.0.3; required create/update release semantics.
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.4 # zizmor: ignore[superfluous-actions]
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.4 # zizmor: ignore[superfluous-actions]
         with:
           files: |
             models/${{ needs.detect-model.outputs.artifact }}
