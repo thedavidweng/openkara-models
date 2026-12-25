@@ -1,9 +1,9 @@
 [tools]
 python = "3.11.18"
 uv = "0.13.10"
-hk = "2.11.0"
+hk = "2.17.0"
 "github:jdx/arbitre" = "3.1.0"
-zizmor = "1.31.1"
+zizmor = "1.33.1"
 
 [hooks]
 postinstall = "hk install --mise"
