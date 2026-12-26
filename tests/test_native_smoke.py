@@ -391,6 +391,12 @@ def test_download_model_streams_and_verifies_catalog_size(tmp_path: Path, monkey
     )]
 
 
+def test_find_ort_library_accepts_major_versioned_linux_library(tmp_path: Path) -> None:
+    library = tmp_path / "libonnxruntime.so.1"
+    library.write_bytes(b"runtime")
+    assert native_harness.find_ort_library(tmp_path) == library
+
+
 def test_native_harness_backward_compatible_reexports() -> None:
     assert run_native_smoke._sha256_file is native_harness.sha256_file
     assert run_native_smoke._find_lib is native_harness.find_ort_library

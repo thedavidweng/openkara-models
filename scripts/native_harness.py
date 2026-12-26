@@ -33,7 +33,7 @@ def find_ort_library(dest: Path) -> Path:
     if not libraries:
         libraries = [
             *dest.rglob("libonnxruntime.*.*.*.dylib"),
-            *dest.rglob("libonnxruntime.so.*.*.*"),
+            *dest.rglob("libonnxruntime.so.*"),
         ]
     if len(libraries) != 1:
         raise ValueError("runtime archive must contain exactly one ORT runtime library")
