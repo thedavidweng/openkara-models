@@ -17,12 +17,12 @@ import struct
 import sys
 import urllib.error
 import urllib.request
-import zipfile
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import archive_utils  # noqa: E402
+import verified_download  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK_PATH = ROOT / "ort" / "plugin-lock.json"
@@ -50,6 +50,7 @@ TARGET_SPECS: dict[str, dict[str, str]] = {
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _WHEELHOST_RE = re.compile(r"^https://files\.pythonhosted\.org/packages/[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{60}/[^/?#]+\.whl$")
+_NLIST64_STRUCT = struct.Struct("<IBBHQ")
 
 
 def parse_semver(version: str) -> tuple[int, int, int]:
@@ -84,30 +85,12 @@ def load_lock(path: Path = LOCK_PATH) -> dict[str, Any]:
 
 
 def sha256_file(path: Path) -> tuple[int, str]:
-    with path.open("rb") as stream:
-        return path.stat().st_size, hashlib.file_digest(stream, "sha256").hexdigest()
+    return verified_download.sha256_file(path)
 
 
 def download_verified_bytes(url: str, dest: Path, size: int, sha256: str) -> Path:
     """Download ``url`` to ``dest`` and enforce exact size and SHA-256."""
-    if dest.is_file() and sha256_file(dest) == (size, sha256):
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + ".part")
-    try:
-        with urllib.request.urlopen(url, timeout=300) as response, partial.open("wb") as out:
-            shutil.copyfileobj(response, out)
-        actual = sha256_file(partial)
-        if actual != (size, sha256):
-            raise ValueError(
-                f"{url}: expected {size} bytes sha256 {sha256}, got {actual[0]} bytes sha256 {actual[1]}"
-            )
-        partial.replace(dest)
-    except Exception:
-        if partial.exists():
-            partial.unlink()
-        raise
-    return dest
+    return verified_download.download_verified(url, dest, expected_size=size, expected_sha256=sha256)
 
 
 def download_verified_wheel(
@@ -134,42 +117,31 @@ def download_verified_wheel(
 
 
 def _verify_members(wheel_path: Path, expected_members: dict[str, dict[str, Any]]) -> None:
-    files = archive_utils.safe_read_archive(wheel_path)
-    if set(files) != set(expected_members):
-        missing = sorted(set(expected_members) - set(files))
-        extra = sorted(set(files) - set(expected_members))
-        raise ValueError(f"{wheel_path.name}: wheel member mismatch (missing={missing}, extra={extra})")
-    for name, raw in files.items():
-        digest = hashlib.sha256(raw).hexdigest()
-        expected = expected_members[name]
-        if (len(raw), digest) != (expected["size"], expected["sha256"]):
-            raise ValueError(
-                f"{wheel_path.name}: member {name} mismatch "
-                f"(expected {expected['size']} {expected['sha256']}, got {len(raw)} {digest})"
-            )
+    verified_download.verify_zip_members(wheel_path, expected_members)
 
 
 def _pe_exports(data: bytes) -> tuple[int, list[str]]:
     if len(data) < 0x40 or data[:2] != b"MZ":
         raise ValueError("plugin DLL is not a valid MZ executable")
-    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    view = memoryview(data)
+    pe_off = struct.unpack_from("<I", view, 0x3C)[0]
     if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\0\0":
         raise ValueError("plugin DLL is missing PE header")
-    machine, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+    machine, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", view, pe_off + 4)
     opt_off = pe_off + 24
     if opt_off + opt_size > len(data):
         raise ValueError("plugin DLL optional header truncated")
-    magic = struct.unpack_from("<H", data, opt_off)[0]
+    magic = struct.unpack_from("<H", view, opt_off)[0]
     if magic != 0x20B:
         raise ValueError(f"plugin DLL is not PE32+ (magic={hex(magic)})")
-    exp_rva, _ = struct.unpack_from("<II", data, opt_off + 112)
+    exp_rva, _ = struct.unpack_from("<II", view, opt_off + 112)
     if exp_rva == 0:
         raise ValueError("plugin DLL has no export directory")
     sec_off = opt_off + opt_size
     sections = []
     for i in range(num_sections):
         s_off = sec_off + i * 40
-        vsize, va, rsize, rptr = struct.unpack_from("<IIII", data, s_off + 8)
+        vsize, va, rsize, rptr = struct.unpack_from("<IIII", view, s_off + 8)
         sections.append((va, max(vsize, rsize), rptr))
 
     def rva_to_off(rva: int) -> int:
@@ -179,14 +151,16 @@ def _pe_exports(data: bytes) -> tuple[int, list[str]]:
         raise ValueError(f"unmapped PE export RVA {hex(rva)}")
 
     exp_off = rva_to_off(exp_rva)
-    num_names = struct.unpack_from("<I", data, exp_off + 24)[0]
-    names_rva = struct.unpack_from("<I", data, exp_off + 32)[0]
+    num_names = struct.unpack_from("<I", view, exp_off + 24)[0]
+    names_rva = struct.unpack_from("<I", view, exp_off + 32)[0]
     names_off = rva_to_off(names_rva)
     names: list[str] = []
-    for i in range(num_names):
-        nrva = struct.unpack_from("<I", data, names_off + i * 4)[0]
+    name_rvas = view[names_off : names_off + num_names * 4]
+    for (nrva,) in struct.iter_unpack("<I", name_rvas):
         noff = rva_to_off(nrva)
-        end = data.index(b"\0", noff)
+        end = data.find(b"\0", noff)
+        if end < 0:
+            raise ValueError("unterminated PE export name")
         names.append(data[noff:end].decode("ascii", errors="replace"))
     return machine, names
 
@@ -194,25 +168,27 @@ def _pe_exports(data: bytes) -> tuple[int, list[str]]:
 def _macho_arm64_exports(data: bytes) -> set[str]:
     if len(data) < 32:
         raise ValueError("plugin dylib is truncated")
-    magic_be = struct.unpack_from(">I", data, 0)[0]
-    slices: list[tuple[int, bytes]] = []
+    view = memoryview(data)
+    magic_be = struct.unpack_from(">I", view, 0)[0]
+    slices: list[tuple[int, int, int]] = []
     if magic_be == 0xCAFEBABE:
-        nfat = struct.unpack_from(">I", data, 4)[0]
+        nfat = struct.unpack_from(">I", view, 4)[0]
         for i in range(nfat):
-            cputype, _, offset, size, _ = struct.unpack_from(">IIIII", data, 8 + i * 20)
-            slices.append((cputype, data[offset : offset + size]))
-    elif struct.unpack_from("<I", data, 0)[0] == 0xFEEDFACF:
-        cputype = struct.unpack_from("<I", data, 4)[0]
-        slices.append((cputype, data))
+            cputype, _, offset, size, _ = struct.unpack_from(">IIIII", view, 8 + i * 20)
+            slices.append((cputype, offset, size))
+    elif struct.unpack_from("<I", view, 0)[0] == 0xFEEDFACF:
+        cputype = struct.unpack_from("<I", view, 4)[0]
+        slices.append((cputype, 0, len(data)))
     else:
         raise ValueError("plugin dylib is not a valid Mach-O binary")
 
-    arm64_slices = [sdata for cputype, sdata in slices if cputype == 0x0100000C]
+    arm64_slices = [(offset, size) for cputype, offset, size in slices if cputype == 0x0100000C]
     if not arm64_slices:
         raise ValueError("plugin dylib does not contain an arm64 slice")
 
-    sdata = arm64_slices[0]
-    if struct.unpack_from("<I", sdata, 0)[0] != 0xFEEDFACF:
+    slice_offset, declared_size = arm64_slices[0]
+    sdata = view[slice_offset : slice_offset + declared_size]
+    if len(sdata) < 4 or struct.unpack_from("<I", sdata, 0)[0] != 0xFEEDFACF:
         raise ValueError("arm64 slice is not 64-bit Mach-O")
     ncmds = struct.unpack_from("<I", sdata, 16)[0]
     off = 32
@@ -221,13 +197,36 @@ def _macho_arm64_exports(data: bytes) -> set[str]:
         cmd, cmdsize = struct.unpack_from("<II", sdata, off)
         if cmd == 0x2:  # LC_SYMTAB
             symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", sdata, off + 8)
-            strtab = sdata[stroff : stroff + strsize]
-            for idx in range(nsyms):
-                nlist_off = symoff + idx * 16
-                n_strx, n_type, n_sect, _, _ = struct.unpack_from("<IBBHQ", sdata, nlist_off)
-                if (n_type & 0x01) and n_sect != 0 and n_strx < len(strtab):
-                    end = strtab.index(b"\0", n_strx)
-                    exported.add(strtab[n_strx:end].decode("ascii", errors="replace"))
+            strtab_len = max(0, min(strsize, len(sdata) - stroff))
+            strtab_start = slice_offset + stroff
+            strtab_end = strtab_start + strtab_len
+            # ASCII decoding is one character per input byte even with
+            # errors="replace", so string offsets remain byte-aligned.
+            strtab_text = str(sdata[stroff : stroff + strtab_len], "ascii", "replace")
+            parts = strtab_text.split("\0")
+            terminated = strtab_text.endswith("\0")
+            last_part = len(parts) - 1
+            string_offsets: dict[int, str] = {}
+            part_offset = 0
+            for part_index, part in enumerate(parts):
+                if part_index < last_part or terminated:
+                    string_offsets[part_offset] = part
+                part_offset += len(part) + 1
+
+            nlists = sdata[symoff : symoff + nsyms * 16]
+            add_export = exported.add
+            find_nul = data.find
+            lookup_string = string_offsets.get
+            for n_strx, n_type, n_sect, _, _ in _NLIST64_STRUCT.iter_unpack(nlists):
+                if (n_type & 0x01) and n_sect != 0 and n_strx < strtab_len:
+                    symbol = lookup_string(n_strx)
+                    if symbol is None:
+                        start = strtab_start + n_strx
+                        end = find_nul(b"\0", start, strtab_end)
+                        if end < 0:
+                            raise ValueError("unterminated Mach-O symbol name")
+                        symbol = data[start:end].decode("ascii", errors="replace")
+                    add_export(symbol)
         off += cmdsize
     return exported
 
@@ -257,17 +256,12 @@ def _extract_min_ort_version(readme_text: str, lib_bytes: bytes) -> str:
     raise ValueError("could not determine minimum required ORT version from plugin wheel")
 
 
-def check_wheel_compatibility(
-    wheel_path: Path,
+def _validate_compatibility_request(
     target: str,
     version: str,
     locked_ort_version: str,
     locked_ort_c_api_level: int,
-    *,
-    expected_size: int | None = None,
-    expected_sha256: str | None = None,
-) -> dict[str, Any]:
-    """Verify a plugin wheel's hash, structure, native EP exports, and ORT compatibility."""
+) -> tuple[int, int, int]:
     if target not in TARGET_SPECS:
         raise ValueError(f"unsupported plugin target: {target!r}")
     parse_semver(version)
@@ -276,26 +270,45 @@ def check_wheel_compatibility(
         raise ValueError(
             f"locked ORT C API level {locked_ort_c_api_level} is below minimum plugin EP level {MIN_PLUGIN_EP_API_LEVEL}"
         )
+    return locked_ort_tuple
 
+
+def _verify_wheel_digest(
+    wheel_path: Path,
+    expected_size: int | None,
+    expected_sha256: str | None,
+) -> tuple[int, str]:
     actual_size, actual_sha256 = sha256_file(wheel_path)
     if expected_size is not None and actual_size != expected_size:
         raise ValueError(f"{wheel_path.name}: size mismatch (expected {expected_size}, got {actual_size})")
     if expected_sha256 is not None and actual_sha256 != expected_sha256:
         raise ValueError(f"{wheel_path.name}: sha256 mismatch (expected {expected_sha256}, got {actual_sha256})")
+    return actual_size, actual_sha256
 
-    files = archive_utils.safe_read_archive(wheel_path)
-    dist_info = f"{DIST_PREFIX}-{version}.dist-info"
-    metadata_path = f"{dist_info}/METADATA"
-    wheel_info_path = f"{dist_info}/WHEEL"
-    init_path = f"{DIST_PREFIX}/__init__.py"
-    readme_path = f"{DIST_PREFIX}/README.md"
+
+def _required_wheel_members(version: str, target: str) -> tuple[dict[str, str], dict[str, str]]:
     spec = TARGET_SPECS[target]
-    library_member = spec["library_member"]
+    dist_info = f"{DIST_PREFIX}-{version}.dist-info"
+    return spec, {
+        "metadata": f"{dist_info}/METADATA",
+        "wheel_info": f"{dist_info}/WHEEL",
+        "init": f"{DIST_PREFIX}/__init__.py",
+        "readme": f"{DIST_PREFIX}/README.md",
+        "library": spec["library_member"],
+    }
 
-    for required in (metadata_path, wheel_info_path, init_path, readme_path, library_member):
+
+def _require_wheel_members(
+    files: dict[str, bytes], wheel_path: Path, members: dict[str, str]
+) -> None:
+    for required in members.values():
         if required not in files:
             raise ValueError(f"{wheel_path.name}: missing required wheel member {required}")
 
+
+def _validate_wheel_metadata(
+    files: dict[str, bytes], wheel_path: Path, metadata_path: str, version: str
+) -> str:
     metadata = files[metadata_path].decode("utf-8")
     name_match = re.search(r"^Name:\s*(.+)$", metadata, re.MULTILINE)
     ver_match = re.search(r"^Version:\s*(.+)$", metadata, re.MULTILINE)
@@ -304,18 +317,25 @@ def check_wheel_compatibility(
         raise ValueError(f"{wheel_path.name}: unexpected METADATA Name")
     if not ver_match or ver_match.group(1).strip() != version:
         raise ValueError(f"{wheel_path.name}: unexpected METADATA Version")
-    requires_python = req_py_match.group(1).strip() if req_py_match else ""
+    return req_py_match.group(1).strip() if req_py_match else ""
 
+
+def _validate_wheel_tags(
+    files: dict[str, bytes], wheel_path: Path, wheel_info_path: str, spec: dict[str, str]
+) -> None:
     wheel_txt = files[wheel_info_path].decode("utf-8")
     tags = [m.group(1).strip() for m in re.finditer(r"^Tag:\s*(.+)$", wheel_txt, re.MULTILINE)]
     if spec["wheel_tag"] not in tags:
         raise ValueError(f"{wheel_path.name}: WHEEL tags {tags!r} missing {spec['wheel_tag']!r}")
 
+
+def _validate_ep_declaration(files: dict[str, bytes], wheel_path: Path, init_path: str) -> None:
     init_txt = files[init_path].decode("utf-8")
     if EP_NAME not in init_txt:
         raise ValueError(f"{wheel_path.name}: __init__.py does not declare {EP_NAME}")
 
-    lib_bytes = files[library_member]
+
+def _validate_native_exports(wheel_path: Path, target: str, library_member: str, lib_bytes: bytes) -> None:
     if EP_NAME.encode("ascii") not in lib_bytes:
         raise ValueError(f"{wheel_path.name}: {library_member} missing {EP_NAME} symbol/string")
 
@@ -332,17 +352,62 @@ def check_wheel_compatibility(
         if missing_exports:
             raise ValueError(f"{wheel_path.name}: missing dylib exports {sorted(missing_exports)}")
 
+
+def _validate_ort_floor(
+    files: dict[str, bytes],
+    wheel_path: Path,
+    readme_path: str,
+    lib_bytes: bytes,
+    locked_ort_tuple: tuple[int, int, int],
+    locked_ort_version: str,
+) -> str:
     readme_txt = files[readme_path].decode("utf-8")
     min_ort_version = _extract_min_ort_version(readme_txt, lib_bytes)
     if locked_ort_tuple < parse_semver(min_ort_version):
         raise ValueError(
             f"{wheel_path.name}: requires ORT >= {min_ort_version}, but locked ORT is {locked_ort_version}"
         )
+    return min_ort_version
 
-    members = {
+
+def _member_digests(files: dict[str, bytes]) -> dict[str, dict[str, Any]]:
+    return {
         name: {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
         for name, raw in sorted(files.items())
     }
+
+
+def check_wheel_compatibility(
+    wheel_path: Path,
+    target: str,
+    version: str,
+    locked_ort_version: str,
+    locked_ort_c_api_level: int,
+    *,
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Verify a plugin wheel's hash, structure, native EP exports, and ORT compatibility."""
+    locked_ort_tuple = _validate_compatibility_request(
+        target, version, locked_ort_version, locked_ort_c_api_level
+    )
+    actual_size, actual_sha256 = _verify_wheel_digest(wheel_path, expected_size, expected_sha256)
+
+    files = archive_utils.safe_read_archive(wheel_path)
+    spec, members = _required_wheel_members(version, target)
+    _require_wheel_members(files, wheel_path, members)
+
+    requires_python = _validate_wheel_metadata(files, wheel_path, members["metadata"], version)
+    _validate_wheel_tags(files, wheel_path, members["wheel_info"], spec)
+    _validate_ep_declaration(files, wheel_path, members["init"])
+
+    library_member = members["library"]
+    lib_bytes = files[library_member]
+    _validate_native_exports(wheel_path, target, library_member, lib_bytes)
+    min_ort_version = _validate_ort_floor(
+        files, wheel_path, members["readme"], lib_bytes, locked_ort_tuple, locked_ort_version
+    )
+
     return {
         "size": actual_size,
         "sha256": actual_sha256,
@@ -350,14 +415,13 @@ def check_wheel_compatibility(
         "min_ort_version": min_ort_version,
         "library_member": library_member,
         "ep_name": EP_NAME,
-        "members": members,
+        "members": _member_digests(files),
     }
 
 
-def validate_lock(
-    lock: dict[str, Any], nuget_lock: dict[str, Any] | None = None
-) -> list[str]:
-    """Validate ort/plugin-lock.json structure, digests, and ORT compatibility."""
+def _validate_schema_and_package(
+    lock: dict[str, Any]
+) -> tuple[list[str], str, str, tuple[int, int, int] | None]:
     errors: list[str] = []
     if lock.get("schema_version") != "openkara.ort-plugin-lock/v1":
         errors.append(f"unexpected schema_version: {lock.get('schema_version')!r}")
@@ -382,7 +446,15 @@ def validate_lock(
     except ValueError as e:
         errors.append(f"package.min_ort_version invalid: {e}")
         min_ort_tuple = None
+    return errors, version, min_ort, min_ort_tuple
 
+
+def _validate_compatibility_block(
+    lock: dict[str, Any],
+    min_ort: str,
+    min_ort_tuple: tuple[int, int, int] | None,
+) -> tuple[list[str], str, tuple[int, int, int] | None]:
+    errors: list[str] = []
     compat = lock.get("compatibility", {})
     if compat.get("ep_name") != EP_NAME:
         errors.append(f"compatibility.ep_name must be {EP_NAME!r}, got {compat.get('ep_name')!r}")
@@ -405,22 +477,82 @@ def validate_lock(
         errors.append(
             f"compatibility.ort_version {ort_version!r} is below package.min_ort_version {min_ort!r}"
         )
+    return errors, ort_version, ort_tuple
 
+
+def _validate_nuget_compatibility(
+    nuget_lock: dict[str, Any],
+    min_ort: str,
+    min_ort_tuple: tuple[int, int, int] | None,
+    ort_version: str,
+    ort_tuple: tuple[int, int, int] | None,
+) -> list[str]:
+    errors: list[str] = []
+    locked_ort = nuget_lock.get("package", {}).get("version", "")
+    try:
+        locked_tuple = parse_semver(locked_ort)
+    except ValueError as e:
+        errors.append(f"nuget lock package.version invalid: {e}")
+    else:
+        if min_ort_tuple is not None and locked_tuple < min_ort_tuple:
+            errors.append(
+                f"locked ORT {locked_ort!r} is below plugin min_ort_version {min_ort!r}"
+            )
+        if ort_tuple is not None and ort_tuple > locked_tuple:
+            errors.append(
+                f"plugin compatibility.ort_version {ort_version!r} exceeds locked ORT {locked_ort!r}"
+            )
+    return errors
+
+
+def _validate_member_digests(target: str, members: Any, lib_member: Any) -> list[str]:
+    if not isinstance(members, dict) or lib_member not in members:
+        return [f"targets.{target}.members missing {lib_member!r}"]
+    errors: list[str] = []
+    for member_name, digest in members.items():
+        if not isinstance(digest, dict) or type(digest.get("size")) is not int or digest["size"] < 0:
+            errors.append(f"targets.{target}.members.{member_name} invalid size")
+        if not isinstance(digest, dict) or not _SHA256_RE.fullmatch(digest.get("sha256", "")):
+            errors.append(f"targets.{target}.members.{member_name} invalid sha256")
+    return errors
+
+
+def _validate_target_entry(
+    target: str, spec: dict[str, str], entry: dict[str, Any], version: str
+) -> list[str]:
+    errors: list[str] = []
+    if entry.get("wheel_tag") != spec["wheel_tag"]:
+        errors.append(f"targets.{target}.wheel_tag must be {spec['wheel_tag']!r}")
+    expected_filename = f"{DIST_PREFIX}-{version}-{spec['wheel_tag']}.whl" if _VERSION_RE.fullmatch(version) else ""
+    if expected_filename and entry.get("filename") != expected_filename:
+        errors.append(f"targets.{target}.filename must be {expected_filename!r}, got {entry.get('filename')!r}")
+    url = entry.get("url", "")
+    if not _WHEELHOST_RE.fullmatch(url) or not url.endswith("/" + entry.get("filename", "")):
+        errors.append(f"targets.{target}.url must be a pythonhosted URL ending in filename, got {url!r}")
+    if type(entry.get("size")) is not int or entry["size"] <= 0:
+        errors.append(f"targets.{target}.size must be a positive int")
+    if not _SHA256_RE.fullmatch(entry.get("sha256", "")):
+        errors.append(f"targets.{target}.sha256 must be 64 lowercase hex chars")
+    lib_member = entry.get("library_member")
+    if lib_member != spec["library_member"]:
+        errors.append(f"targets.{target}.library_member must be {spec['library_member']!r}")
+    errors.extend(_validate_member_digests(target, entry.get("members"), lib_member))
+    return errors
+
+
+def validate_lock(
+    lock: dict[str, Any], nuget_lock: dict[str, Any] | None = None
+) -> list[str]:
+    """Validate ort/plugin-lock.json structure, digests, and ORT compatibility."""
+    errors: list[str] = []
+    package_errors, version, min_ort, min_ort_tuple = _validate_schema_and_package(lock)
+    errors.extend(package_errors)
+    compat_errors, ort_version, ort_tuple = _validate_compatibility_block(lock, min_ort, min_ort_tuple)
+    errors.extend(compat_errors)
     if nuget_lock is not None:
-        locked_ort = nuget_lock.get("package", {}).get("version", "")
-        try:
-            locked_tuple = parse_semver(locked_ort)
-        except ValueError as e:
-            errors.append(f"nuget lock package.version invalid: {e}")
-        else:
-            if min_ort_tuple is not None and locked_tuple < min_ort_tuple:
-                errors.append(
-                    f"locked ORT {locked_ort!r} is below plugin min_ort_version {min_ort!r}"
-                )
-            if ort_tuple is not None and ort_tuple > locked_tuple:
-                errors.append(
-                    f"plugin compatibility.ort_version {ort_version!r} exceeds locked ORT {locked_ort!r}"
-                )
+        errors.extend(
+            _validate_nuget_compatibility(nuget_lock, min_ort, min_ort_tuple, ort_version, ort_tuple)
+        )
 
     targets = lock.get("targets")
     if not isinstance(targets, dict) or set(targets) != set(TARGET_SPECS):
@@ -428,33 +560,8 @@ def validate_lock(
         return errors
 
     for target, spec in TARGET_SPECS.items():
-        entry = targets[target]
-        if entry.get("wheel_tag") != spec["wheel_tag"]:
-            errors.append(f"targets.{target}.wheel_tag must be {spec['wheel_tag']!r}")
-        expected_filename = f"{DIST_PREFIX}-{version}-{spec['wheel_tag']}.whl" if _VERSION_RE.fullmatch(version) else ""
-        if expected_filename and entry.get("filename") != expected_filename:
-            errors.append(f"targets.{target}.filename must be {expected_filename!r}, got {entry.get('filename')!r}")
-        url = entry.get("url", "")
-        if not _WHEELHOST_RE.fullmatch(url) or not url.endswith("/" + entry.get("filename", "")):
-            errors.append(f"targets.{target}.url must be a pythonhosted URL ending in filename, got {url!r}")
-        if type(entry.get("size")) is not int or entry["size"] <= 0:
-            errors.append(f"targets.{target}.size must be a positive int")
-        if not _SHA256_RE.fullmatch(entry.get("sha256", "")):
-            errors.append(f"targets.{target}.sha256 must be 64 lowercase hex chars")
-        lib_member = entry.get("library_member")
-        if lib_member != spec["library_member"]:
-            errors.append(f"targets.{target}.library_member must be {spec['library_member']!r}")
-        members = entry.get("members")
-        if not isinstance(members, dict) or lib_member not in members:
-            errors.append(f"targets.{target}.members missing {lib_member!r}")
-        else:
-            for member_name, digest in members.items():
-                if not isinstance(digest, dict) or type(digest.get("size")) is not int or digest["size"] < 0:
-                    errors.append(f"targets.{target}.members.{member_name} invalid size")
-                if not isinstance(digest, dict) or not _SHA256_RE.fullmatch(digest.get("sha256", "")):
-                    errors.append(f"targets.{target}.members.{member_name} invalid sha256")
+        errors.extend(_validate_target_entry(target, spec, targets[target], version))
     return errors
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)

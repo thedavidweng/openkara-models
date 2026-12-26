@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import plugin_package  # noqa: E402
+import verified_download  # noqa: E402
 
 
 def _make_pe32plus_dll(exports: list[str], *, machine: int = 0x8664) -> bytes:
@@ -128,6 +129,40 @@ def test_pe_and_macho_export_parsers():
 
     macho_thin = _make_macho_arm64(["_CreateEpFactories"], fat=False)
     assert plugin_package._macho_arm64_exports(macho_thin) == {"_CreateEpFactories"}
+
+
+def test_verify_zip_members_accepts_and_rejects_streamed_members(tmp_path):
+    members = {"pkg/a.bin": b"a" * 1024, "pkg/b.bin": b"b" * 2048}
+    wheel = tmp_path / "members.whl"
+    with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, payload in members.items():
+            zf.writestr(name, payload)
+    expected = {
+        name: {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        for name, payload in members.items()
+    }
+    verified_download.verify_zip_members(wheel, expected)
+
+    bad_digest = dict(expected)
+    bad_digest["pkg/a.bin"] = {"size": 1024, "sha256": "0" * 64}
+    with pytest.raises(ValueError, match="member pkg/a.bin mismatch"):
+        verified_download.verify_zip_members(wheel, bad_digest)
+
+    missing_member = dict(expected)
+    del missing_member["pkg/b.bin"]
+    with pytest.raises(ValueError, match="wheel member mismatch"):
+        verified_download.verify_zip_members(wheel, missing_member)
+
+
+def test_macho_string_table_interior_and_unterminated_entries():
+    macho = bytearray(_make_macho_arm64(["_abcdef"], fat=False))
+    struct.pack_into("<I", macho, 56, 2)  # point inside the symbol, matching legacy parsing
+    assert plugin_package._macho_arm64_exports(bytes(macho)) == {"abcdef"}
+
+    macho = bytearray(_make_macho_arm64(["_abcdef"], fat=False))
+    macho[-1] = ord("X")
+    with pytest.raises(ValueError, match="unterminated Mach-O symbol name"):
+        plugin_package._macho_arm64_exports(bytes(macho))
 
 
 def test_check_wheel_compatibility_accepts_valid_wheels(tmp_path):
