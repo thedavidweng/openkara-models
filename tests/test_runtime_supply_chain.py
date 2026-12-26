@@ -122,6 +122,7 @@ def test_write_tar_replaces_archive_deterministically_and_cleans_temp_file(tmp_p
     gen._write_tar(archive, files)
     first = archive.read_bytes()
     assert first
+    assert (archive.stat().st_mode & 0o077) == 0
     gen._write_tar(archive, files)
     assert archive.read_bytes() == first
     assert [path.name for path in tmp_path.iterdir()] == [archive.name]

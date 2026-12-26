@@ -61,7 +61,6 @@ def _load_lock() -> dict[str, Any]:
 def _write_tar(archive: Path, files: dict[str, bytes], fixed_timestamp: int = 315532800) -> None:
     import gzip
 
-    mode = archive.stat().st_mode & 0o777 if archive.exists() else 0o644
     fd, temp_name = tempfile.mkstemp(
         prefix=f".{archive.name}.", suffix=".tmp", dir=archive.parent
     )
@@ -81,7 +80,6 @@ def _write_tar(archive: Path, files: dict[str, bytes], fixed_timestamp: int = 31
                         info.uname = ""
                         info.gname = ""
                         tar.addfile(info, io.BytesIO(data))
-        os.chmod(temp_path, mode)
         os.replace(temp_path, archive)
     except BaseException:
         temp_path.unlink(missing_ok=True)
