@@ -156,6 +156,8 @@ def _pe_exports(data: bytes) -> tuple[int, list[str]]:
     names_off = rva_to_off(names_rva)
     names: list[str] = []
     name_rvas = view[names_off : names_off + num_names * 4]
+    if len(name_rvas) != num_names * 4:
+        raise ValueError("truncated PE export name table")
     for (nrva,) in struct.iter_unpack("<I", name_rvas):
         noff = rva_to_off(nrva)
         end = data.find(b"\0", noff)
@@ -214,6 +216,8 @@ def _macho_arm64_exports(data: bytes) -> set[str]:
                 part_offset += len(part) + 1
 
             nlists = sdata[symoff : symoff + nsyms * 16]
+            if len(nlists) != nsyms * 16:
+                raise ValueError("truncated Mach-O symbol table")
             add_export = exported.add
             find_nul = data.find
             lookup_string = string_offsets.get

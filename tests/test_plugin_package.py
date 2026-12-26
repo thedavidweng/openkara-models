@@ -165,6 +165,31 @@ def test_macho_string_table_interior_and_unterminated_entries():
         plugin_package._macho_arm64_exports(bytes(macho))
 
 
+def test_pe_and_macho_reject_truncated_export_tables():
+    edata_raw = 0x200
+    edata_rva = 0x1000
+    sec_off = 0x80 + 24 + 240
+    pe = bytearray(_make_pe32plus_dll(["CreateEpFactories"]))
+    pe.extend(b"\0" * 4)
+    table_off = len(pe) - 4
+    struct.pack_into("<I", pe, table_off, edata_rva + 44)
+    struct.pack_into("<I", pe, edata_raw + 24, 2)
+    struct.pack_into("<I", pe, edata_raw + 32, edata_rva + table_off - edata_raw)
+    vsize, va, rsize, rptr = struct.unpack_from("<IIII", pe, sec_off + 8)
+    struct.pack_into("<IIII", pe, sec_off + 8, vsize + 4, va, rsize + 4, rptr)
+    with pytest.raises(ValueError, match="truncated PE export name table"):
+        plugin_package._pe_exports(bytes(pe))
+
+    macho = bytearray(_make_macho_arm64(["_abcdef"], fat=False))
+    macho.extend(b"\0" * 16)
+    symoff = len(macho) - 16
+    macho[symoff:] = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, 0)
+    struct.pack_into("<I", macho, 40, symoff)
+    struct.pack_into("<I", macho, 44, 2)
+    with pytest.raises(ValueError, match="truncated Mach-O symbol table"):
+        plugin_package._macho_arm64_exports(bytes(macho))
+
+
 def test_check_wheel_compatibility_accepts_valid_wheels(tmp_path):
     win_whl = _build_wheel(tmp_path / "win.whl", version="0.6.0", target="x86_64-pc-windows-msvc")
     mac_whl = _build_wheel(tmp_path / "mac.whl", version="0.6.0", target="aarch64-apple-darwin")
