@@ -11,13 +11,18 @@ Covers:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import native_harness  # noqa: E402
 import run_native_smoke  # noqa: E402
+import run_runtime_benchmarks  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -302,3 +307,94 @@ def test_smoke_cpp_compiles_for_webgpu_ep_and_pre23_ort(tmp_path: Path) -> None:
     assert "RegisterExecutionProviderLibrary" in src
     assert "WebGpuExecutionProvider" in src
     assert "#if ORT_API_VERSION >= 23" in src
+
+
+class _ChunkedResponse:
+    def __init__(self, payload: bytes, read_sizes: list[int]):
+        self.payload = payload
+        self.offset = 0
+        self.read_sizes = read_sizes
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        self.read_sizes.append(size)
+        if self.offset >= len(self.payload):
+            return b""
+        end = min(len(self.payload), self.offset + size)
+        chunk = self.payload[self.offset:end]
+        self.offset = end
+        return chunk
+
+
+def test_stream_download_verified_uses_bounded_chunks(tmp_path: Path, monkeypatch) -> None:
+    payload = bytes(range(256)) * 3
+    digest = hashlib.sha256(payload).hexdigest()
+    read_sizes: list[int] = []
+
+    def fake_urlopen(url: str, timeout: int):
+        assert url == "https://example.test/model.onnx"
+        assert timeout == 17
+        return _ChunkedResponse(payload, read_sizes)
+
+    monkeypatch.setattr(native_harness.urllib.request, "urlopen", fake_urlopen)
+    dest = tmp_path / "model.onnx"
+    assert native_harness.stream_download_verified(
+        "https://example.test/model.onnx", dest, len(payload), digest,
+        timeout=17, chunk_size=64,
+    ) == (len(payload), digest)
+    assert dest.read_bytes() == payload
+    assert read_sizes
+    assert set(read_sizes) == {64}
+
+
+def test_stream_download_verified_mismatch_preserves_existing_file(tmp_path: Path, monkeypatch) -> None:
+    old = b"verified-old"
+    payload = b"replacement"
+    dest = tmp_path / "model.onnx"
+    dest.write_bytes(old)
+    monkeypatch.setattr(
+        native_harness.urllib.request, "urlopen",
+        lambda url, timeout: _ChunkedResponse(payload, []),
+    )
+    with pytest.raises(ValueError, match="sha256"):
+        native_harness.stream_download_verified(
+            "https://example.test/model.onnx", dest, len(payload), "0" * 64,
+        )
+    assert dest.read_bytes() == old
+    assert not (tmp_path / "model.onnx.part").exists()
+
+
+def test_download_model_streams_and_verifies_catalog_size(tmp_path: Path, monkeypatch) -> None:
+    calls = []
+
+    def fake_stream(url, dest, expected_size, expected_sha256):
+        calls.append((url, dest, expected_size, expected_sha256))
+        dest.write_bytes(b"model")
+        return (5, "a" * 64)
+
+    monkeypatch.setattr(run_runtime_benchmarks, "stream_download_verified", fake_stream)
+    artifact = {
+        "artifact_id": "model.onnx",
+        "filename": "model.onnx",
+        "download_url": "https://example.test/model.onnx",
+        "byte_size": 5,
+        "archive_digest": "a" * 64,
+    }
+    assert run_runtime_benchmarks._download_model(artifact, tmp_path) == tmp_path / "model.onnx"
+    assert calls == [(
+        "https://example.test/model.onnx", tmp_path / "model.onnx", 5, "a" * 64,
+    )]
+
+
+def test_native_harness_backward_compatible_reexports() -> None:
+    assert run_native_smoke._sha256_file is native_harness.sha256_file
+    assert run_native_smoke._find_lib is native_harness.find_ort_library
+    assert run_native_smoke._find_plugin_lib is native_harness.find_plugin_library
+    assert run_native_smoke._build_harness is native_harness.build_smoke_harness
+    assert run_runtime_benchmarks._sha256_file is native_harness.sha256_file
+    assert run_runtime_benchmarks._detect_target is native_harness.detect_target

@@ -8,17 +8,28 @@
 
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include "profile_parser.hpp"
 
 using ort_smoke::count_cpu_nodes;
 using ort_smoke::count_nodes;
 using ort_smoke::count_total_nodes;
+using ort_smoke::summarize_profile;
 
 static int failures = 0;
 
 void check_eq(int actual, int expected, const char* name) {
     if (actual != expected) {
         printf("FAIL: %s: expected %d, got %d\n", name, expected, actual);
+        ++failures;
+    } else {
+        printf("PASS: %s\n", name);
+    }
+}
+
+void check_true(bool value, const char* name) {
+    if (!value) {
+        printf("FAIL: %s\n", name);
         ++failures;
     } else {
         printf("PASS: %s\n", name);
@@ -68,6 +79,26 @@ int main() {
         "CoreMLExecutionProvider"),
         1, "requested_provider_count");
 
+    // The single-pass summary agrees with each compatibility wrapper.
+    const std::string_view mixed_profile = R"([
+        {"cat":"Node","args":{"provider":"CPUExecutionProvider"}},
+        {"cat":"Node","args":{"provider":"CoreMLExecutionProvider"}},
+        {"cat":"Node","args":{"provider":"CPUExecutionProvider"}},
+        {"cat":"Session","args":{}}
+    ])";
+    const ort_smoke::ProfileCounts mixed_counts = summarize_profile(
+        mixed_profile, "CoreMLExecutionProvider");
+    check_true(mixed_counts.valid, "summary_valid");
+    check_eq(mixed_counts.total_nodes, 3, "summary_total_nodes");
+    check_eq(mixed_counts.cpu_nodes, 2, "summary_cpu_nodes");
+    check_eq(mixed_counts.provider_nodes, 1, "summary_provider_nodes");
+    check_eq(count_total_nodes(mixed_profile), mixed_counts.total_nodes,
+             "wrapper_total_matches_summary");
+    check_eq(count_cpu_nodes(mixed_profile), mixed_counts.cpu_nodes,
+             "wrapper_cpu_matches_summary");
+    check_eq(count_nodes(mixed_profile, "CoreMLExecutionProvider"),
+             mixed_counts.provider_nodes, "wrapper_provider_matches_summary");
+
     // Node with no provider field — should not count.
     check_eq(count_cpu_nodes(
         R"([{"cat":"Node","name":"n0","args":{"op_name":"Conv"}}])"),
@@ -83,6 +114,23 @@ int main() {
         R"([{"cat":"Node","name":"n0","args":{"provider":"CPUExecutionProvider","input_type_shape":[{"float":[1,3,224,224]}],"thread_scheduling_stats":{"main_thread":{"thread_pool_name":"pool-1"}}}}])"),
         1, "nested_args_values");
 
+    // Scalar values in unknown fields are skipped without copying them.
+    check_eq(count_cpu_nodes(
+        R"([{"cat":"Node","args":{"provider":"CPUExecutionProvider"},"flags":[true,false,null,-1.25e+7],"precision":0.5}])"),
+        1, "skipped_scalar_values");
+
+    // Unicode escapes in keys and ASCII provider values are compared without
+    // materializing an unescaped string.
+    check_eq(count_cpu_nodes(
+        R"([{"\u0063at":"Node","args":{"provider":"CPUExecutionProvider"}},
+             {"cat":"Node","args":{"provider":"\u0043PUExecutionProvider"}}])"),
+        2, "unicode_escaped_key_and_provider");
+
+    // Escaped quotes and backslashes do not terminate strings early.
+    check_eq(count_cpu_nodes(
+        R"([{"cat":"Node","args":{"provider":"CPUExecutionProvider","note":"a\"b\\c"},"other":"}]}"}])"),
+        1, "escaped_string_contents");
+
     // Realistic ORT profile excerpt.
     check_eq(count_cpu_nodes(
         R"([
@@ -94,6 +142,21 @@ int main() {
         ])"),
         3, "realistic_profile");
 
+    // Token text is a view into the input rather than a heap copy.
+    std::string token_source = R"("cat" 123)";
+    ort_smoke::JsonLexer lex(token_source);
+    const ort_smoke::JsonTok string_token = lex.next();
+    check_true(string_token.type == ort_smoke::JsonTok::Type::String,
+               "lexer_string_type");
+    check_true(string_token.text.data() == token_source.data() + 1,
+               "lexer_zero_copy_string_view");
+    const ort_smoke::JsonTok number_token = lex.next();
+    check_true(number_token.type == ort_smoke::JsonTok::Type::Number,
+               "lexer_number_type");
+    check_true(number_token.text.data() >= token_source.data() &&
+               number_token.text.data() < token_source.data() + token_source.size(),
+               "lexer_zero_copy_number_view");
+
     // Invalid JSON (not an array) — should return -1.
     check_eq(count_cpu_nodes("{}"), -1, "not_array");
 
@@ -102,6 +165,25 @@ int main() {
 
     // Truncated JSON — should return -1.
     check_eq(count_cpu_nodes("[{\"cat\":\"Node\""), -1, "truncated");
+
+    // Trailing non-whitespace after the top-level array — should return -1.
+    check_eq(count_cpu_nodes("[] garbage"), -1, "trailing_garbage");
+
+    // Mismatched nesting inside a skipped object — should return -1.
+    check_eq(count_cpu_nodes(
+        R"([{"cat":"Node","args":{"provider":"CPUExecutionProvider"},"x":{"a":[1,2}}])"),
+        -1, "mismatched_skipped_nesting");
+
+    // Malformed values inside skipped objects — should return -1.
+    check_eq(count_cpu_nodes(
+        R"([{"cat":"Node","args":{"provider":"CPUExecutionProvider"},"x":{"a":@}}])"),
+        -1, "invalid_skipped_value");
+    check_eq(count_cpu_nodes(
+        R"([{"cat":"Node","args":{"provider":"CPUExecutionProvider"},"x":[1,]}])"),
+        -1, "trailing_comma_in_skipped_array");
+    check_eq(count_cpu_nodes(
+        R"([{"cat":"Node","args":{"provider":"CPUExecutionProvider"},"x":{"a":"\q"}}])"),
+        -1, "invalid_escape_in_skipped_string");
 
     if (failures == 0) {
         printf("ALL PASS\n");

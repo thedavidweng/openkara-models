@@ -16,8 +16,12 @@ import numpy as np
 
 import archive_utils
 import spectral_reference
-from run_native_smoke import SPECTRAL_OUTPUT_SHAPE, _build_harness, validation_failures
-from run_runtime_benchmarks import _detect_target
+from native_harness import build_smoke_harness, detect_target, find_ort_library, sha256_file
+from run_native_smoke import SPECTRAL_OUTPUT_SHAPE, validation_failures
+
+# Backward-compatible private re-exports used by existing callers and tests.
+_build_harness = build_smoke_harness
+_detect_target = detect_target
 
 ROOT = Path(__file__).resolve().parents[1]
 FRAMES = 343980
@@ -69,10 +73,9 @@ def qualifies(results: list[dict], target: str) -> bool:
 
 
 def verify_archive(archive: Path, expected_size: int, expected_sha256: str) -> str:
-    if archive.stat().st_size != expected_size:
+    size, digest = sha256_file(archive)
+    if size != expected_size:
         raise ValueError(f"runtime archive size mismatch: {archive}")
-    with archive.open("rb") as file:
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
     if digest != expected_sha256:
         raise ValueError(f"runtime archive SHA-256 mismatch: {archive}")
     return digest
@@ -82,20 +85,7 @@ class Runner:
     def __init__(self, archive: Path, expected_size: int, expected_sha256: str, source: Path, target: str, work: Path):
         digest = verify_archive(archive, expected_size, expected_sha256)
         extracted = archive_utils.safe_extract(archive, work / "runtime")
-        libraries = [
-            p for p in extracted.rglob("*")
-            if p.is_file() and (
-                p.name in {"libonnxruntime.dylib", "libonnxruntime.so", "onnxruntime.dll"}
-                or p.name.startswith("libonnxruntime.so.")
-            )
-        ]
-        exact = [p for p in libraries if p.name in {
-            "libonnxruntime.dylib", "libonnxruntime.so", "onnxruntime.dll"
-        }]
-        libraries = exact or libraries
-        if len(libraries) != 1:
-            raise ValueError("runtime archive must contain one loadable ORT library")
-        self.library = libraries[0].resolve()
+        self.library = find_ort_library(extracted).resolve()
         self.harness = _build_harness(source, work / "harness").resolve()
         self.target = target
         self.digest = digest

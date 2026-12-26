@@ -12,8 +12,14 @@ from pathlib import Path
 import numpy as np
 
 import archive_utils
+from native_harness import build_smoke_harness, find_ort_library, sha256_file
 from ort_api_version import HEADER_REL, required_headers
-from run_native_smoke import _build_harness, _find_lib, _sha256_file, SPECTRAL_OUTPUT_SHAPE, validation_failures
+from run_native_smoke import SPECTRAL_OUTPUT_SHAPE, validation_failures
+
+# Backward-compatible private re-exports used by existing callers and tests.
+_build_harness = build_smoke_harness
+_find_lib = find_ort_library
+_sha256_file = sha256_file
 
 SEGMENT_FRAMES = 343980
 
