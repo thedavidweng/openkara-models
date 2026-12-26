@@ -369,6 +369,18 @@ def test_stream_download_verified_mismatch_preserves_existing_file(tmp_path: Pat
     assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
 
 
+def test_stream_download_removes_owned_staging_file_on_interrupt(tmp_path: Path, monkeypatch) -> None:
+    def interrupted_urlopen(url, timeout):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(native_harness.urllib.request, "urlopen", interrupted_urlopen)
+    with pytest.raises(KeyboardInterrupt):
+        native_harness.stream_download_verified(
+            "https://example.test/model.onnx", tmp_path / "model.onnx", 5, "a" * 64,
+        )
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_download_model_streams_and_verifies_catalog_size(tmp_path: Path, monkeypatch) -> None:
     calls = []
 

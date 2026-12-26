@@ -149,7 +149,7 @@ def stream_download_verified(
             )
         partial.replace(dest)
         return actual
-    except Exception:
+    except BaseException:
         if partial is not None:
             partial.unlink(missing_ok=True)
         raise
