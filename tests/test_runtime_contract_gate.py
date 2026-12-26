@@ -85,6 +85,10 @@ class RuntimeContractTests(unittest.TestCase):
 
         import numpy as np
         import onnx
+        try:
+            import onnxruntime  # noqa: F401
+        except ModuleNotFoundError:
+            self.skipTest("onnxruntime not installed")
         from onnx import TensorProto, helper, numpy_helper
         from onnx_runtime_contract import (
             forbidden_domain_violations,
@@ -113,6 +117,214 @@ class RuntimeContractTests(unittest.TestCase):
 
         self.assertEqual(forbidden_domain_violations(result), [])
         self.assertIn("MatMul", {n.op_type for n in result.graph.node})
+
+    def test_assert_model_compatible_reports_source(self):
+        from onnx_runtime_contract import assert_model_compatible_with_official_ort
+        from onnx import helper, TensorProto
+
+        inp = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])
+        out = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])
+        node = helper.make_node("Identity", ["x"], ["y"], domain="com.microsoft.nchwc")
+        graph = helper.make_graph([node], "g", [inp], [out])
+        model = helper.make_model(
+            graph,
+            opset_imports=[
+                helper.make_opsetid("", 17),
+                helper.make_opsetid("com.microsoft.nchwc", 1),
+            ],
+        )
+        with self.assertRaisesRegex(RuntimeError, "fixture.onnx"):
+            assert_model_compatible_with_official_ort(model, source="fixture.onnx")
+
+    def test_finalize_optimized_model_reuses_preloaded_model_and_saves_once(self):
+        import hashlib
+        import tempfile
+        from unittest import mock
+
+        import onnx
+        from onnx import TensorProto, helper
+        import onnx_runtime_contract as orc
+
+        inp = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])
+        out = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])
+        node = helper.make_node("Identity", ["x"], ["y"])
+        graph = helper.make_graph([node], "g", [inp], [out])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 8
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "model.onnx"
+            onnx.save(model, str(path))
+            expected_key = hashlib.sha256(path.read_bytes()).hexdigest()
+            preloaded = onnx.load(str(path))
+
+            no_read_bytes = mock.patch.object(
+                Path, "read_bytes", side_effect=AssertionError("read_bytes called")
+            )
+            with no_read_bytes:
+                with mock.patch.object(orc.onnx, "load", wraps=orc.onnx.load) as load_mock, \
+                     mock.patch.object(orc.onnx, "save", wraps=orc.onnx.save) as save_mock:
+                    cache_key, returned = orc.finalize_optimized_model(
+                        path,
+                        model=preloaded,
+                        extra_metadata={"test.extra": "yes"},
+                    )
+
+            self.assertEqual(cache_key, expected_key)
+            self.assertIs(returned, preloaded)
+            self.assertEqual(load_mock.call_count, 0)
+            self.assertEqual(save_mock.call_count, 1)
+
+            annotated = onnx.load(str(path))
+            metadata = {p.key: p.value for p in annotated.metadata_props}
+            self.assertEqual(metadata[orc.MODEL_CACHE_KEY_METADATA], expected_key)
+            self.assertEqual(metadata[orc.MODEL_OPTIMIZED_BY_METADATA], "onnxruntime")
+            self.assertEqual(metadata["test.extra"], "yes")
+
+    def test_optimize_and_annotate_loads_and_saves_once_with_all_metadata(self):
+        import contextlib
+        import hashlib
+        import io
+        import sys
+        import tempfile
+        import types
+        from unittest import mock
+
+        import onnx
+        from onnx import TensorProto, helper
+        from spectral_core_graph import CONTRACT_INPUTS, CONTRACT_OUTPUTS
+
+        torch = types.ModuleType("torch")
+        torch_nn = types.ModuleType("torch.nn")
+
+        class Module:
+            pass
+
+        torch_nn.Module = Module
+        torch.nn = torch_nn
+        torch.jit = types.SimpleNamespace(TracerWarning=Warning)
+
+        module_names = ("export_spectral_core", "spectral_core_patch", "demucs_loader")
+        previous = {name: sys.modules.get(name) for name in module_names}
+        try:
+            with mock.patch.dict(sys.modules, {"torch": torch, "torch.nn": torch_nn}):
+                for name in module_names:
+                    sys.modules.pop(name, None)
+                import export_spectral_core as esc
+
+            inputs = [
+                helper.make_tensor_value_info(name, TensorProto.FLOAT, list(shape))
+                for name, shape in CONTRACT_INPUTS
+            ]
+            outputs = [
+                helper.make_tensor_value_info(name, TensorProto.FLOAT, list(shape))
+                for name, shape in CONTRACT_OUTPUTS
+            ]
+            nodes = [
+                helper.make_node("Identity", ["spectral"], ["spectral_out"]),
+                helper.make_node("Identity", ["mix"], ["time_out"]),
+            ]
+            graph = helper.make_graph(nodes, "contract", inputs, outputs)
+            model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+            model.ir_version = 8
+
+            with tempfile.TemporaryDirectory() as tmp:
+                raw = Path(tmp) / "raw.onnx"
+                output = Path(tmp) / "optimized.onnx"
+                onnx.save(model, str(raw))
+                onnx.save(model, str(output))
+                expected_key = hashlib.sha256(output.read_bytes()).hexdigest()
+
+                no_read_bytes = mock.patch.object(
+                    Path, "read_bytes", side_effect=AssertionError("read_bytes called")
+                )
+                with no_read_bytes:
+                    with mock.patch.object(onnx, "load", wraps=onnx.load) as load_mock, \
+                         mock.patch.object(onnx, "save", wraps=onnx.save) as save_mock, \
+                         mock.patch.object(esc, "make_contract_compliant_session", return_value=None):
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            cache_key = esc.optimize_and_annotate(raw, output)
+
+                self.assertEqual(cache_key, expected_key)
+                self.assertEqual(load_mock.call_count, 1)
+                self.assertEqual(save_mock.call_count, 1)
+
+                annotated = onnx.load(str(output))
+                metadata = {p.key: p.value for p in annotated.metadata_props}
+                self.assertEqual(
+                    set(metadata),
+                    {
+                        "openkara.model_cache_key",
+                        "openkara.optimized_by",
+                        "openkara.spectral_contract",
+                        "openkara.tensor_interface",
+                        "openkara.stem_profile",
+                        "openkara.input_semantics",
+                        "openkara.output_semantics",
+                    },
+                )
+                self.assertEqual(metadata["openkara.model_cache_key"], expected_key)
+        finally:
+            for name, previous_module in previous.items():
+                if previous_module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = previous_module
+
+    def test_validate_structure_loads_protobuf_once(self):
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+
+        import numpy as np
+        import onnx
+        from onnx import TensorProto, helper
+        import validate_spectral_contract as vsc
+        from spectral_core_graph import CONTRACT_INPUTS, CONTRACT_OUTPUTS
+
+        inputs = [
+            helper.make_tensor_value_info(name, TensorProto.FLOAT, list(shape))
+            for name, shape in CONTRACT_INPUTS
+        ]
+        outputs = [
+            helper.make_tensor_value_info(name, TensorProto.FLOAT, list(shape))
+            for name, shape in CONTRACT_OUTPUTS
+        ]
+        nodes = [
+            helper.make_node("Identity", ["spectral"], ["spectral_out"]),
+            helper.make_node("Identity", ["mix"], ["time_out"]),
+        ]
+        graph = helper.make_graph(nodes, "contract", inputs, outputs)
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 8
+        for key, value in {
+            "openkara.model_cache_key": "0" * 64,
+            "openkara.optimized_by": "onnxruntime",
+            "openkara.spectral_contract": "openkara.spectral-contract/v1",
+        }.items():
+            prop = model.metadata_props.add()
+            prop.key = key
+            prop.value = value
+
+        class FakeSession:
+            def run(self, outputs, inputs):
+                return (
+                    np.zeros((1, 4, 2, 2, 2048, 336), dtype=np.float32),
+                    np.zeros((1, 4, 2, 343980), dtype=np.float32),
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "artifact.onnx"
+            onnx.save(model, str(path))
+            with mock.patch.object(vsc.onnx, "load", wraps=vsc.onnx.load) as load_mock, \
+                 mock.patch.object(vsc, "make_contract_compliant_session", return_value=FakeSession()):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    session, fixture = vsc.validate_structure(path)
+
+        self.assertEqual(load_mock.call_count, 1)
+        self.assertIsInstance(session, FakeSession)
+        self.assertEqual(len(fixture), 4)
 
     def test_self_test_passes(self):
         from onnx_runtime_contract import run_self_test

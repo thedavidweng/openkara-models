@@ -67,6 +67,23 @@ class SpectralCoreTracePatchTests(unittest.TestCase):
             spectral_out, time_out = core(spectral, mix)
         return spectral, mix, spectral_out, time_out
 
+    def test_contract_constants_are_stable(self):
+        from spectral_core_patch import (
+            CONTRACT_FREQS,
+            HOP,
+            N_FFT,
+            SEGMENT_FRAMES,
+            SEGMENT_SPECTRAL_FRAMES,
+            SPECTRAL_CONTRACT_VERSION,
+        )
+
+        self.assertEqual(N_FFT, 4096)
+        self.assertEqual(HOP, 1024)
+        self.assertEqual(CONTRACT_FREQS, 2048)
+        self.assertEqual(SEGMENT_FRAMES, 343980)
+        self.assertEqual(SEGMENT_SPECTRAL_FRAMES, 336)
+        self.assertEqual(SPECTRAL_CONTRACT_VERSION, "openkara.spectral-contract/v1")
+
     def test_time_out_is_exactly_the_time_branch(self):
         _, mix, _, time_out = self._run_core()
         expected = mix.unsqueeze(1).repeat(1, 4, 1, 1) * 2.0

@@ -44,25 +44,48 @@ def upsert_metadata_prop(onnx_model, key, value):
     prop.value = value
 
 
-def annotate_optimized_model(output_path):
-    """Attach deterministic metadata to the final optimized ONNX artifact.
+def sha256_file(output_path):
+    """Stream a file's SHA-256 without materializing its bytes in Python."""
+    with open(output_path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def finalize_optimized_model(output_path, *, model=None, extra_metadata=()):
+    """Attach deterministic release metadata in one ONNX load/save cycle.
 
     The cache key is derived from the optimized model bytes before metadata is
-    injected so it changes whenever graph structure or weights change.
+    injected so it changes whenever graph structure or weights change. The
+    file hash is streamed because release artifacts range from hundreds of
+    MiB to nearly a GiB.
+
+    Returns ``(cache_key, model)`` so callers can run contract assertions on
+    the same protobuf instance that was annotated and saved.
     """
-    cache_key = hashlib.sha256(output_path.read_bytes()).hexdigest()
-    onnx_model = onnx.load(str(output_path))
+    cache_key = sha256_file(output_path)
+    onnx_model = model if model is not None else onnx.load(str(output_path))
     upsert_metadata_prop(onnx_model, MODEL_CACHE_KEY_METADATA, cache_key)
     upsert_metadata_prop(onnx_model, MODEL_OPTIMIZED_BY_METADATA, "onnxruntime")
+    metadata_items = (
+        extra_metadata.items() if hasattr(extra_metadata, "items") else extra_metadata
+    )
+    for key, value in metadata_items:
+        upsert_metadata_prop(onnx_model, key, value)
     onnx.save(onnx_model, str(output_path))
     print(f"Metadata: {MODEL_CACHE_KEY_METADATA}={cache_key}")
+    return cache_key, onnx_model
+
+
+def annotate_optimized_model(output_path, *, model=None, extra_metadata=()):
+    """Attach deterministic metadata to the final optimized ONNX artifact."""
+    cache_key, _ = finalize_optimized_model(
+        output_path, model=model, extra_metadata=extra_metadata
+    )
     return cache_key
 
 
 def compute_sha256(output_path):
     """Compute and print the artifact SHA-256 checksum."""
-    with open(output_path, "rb") as f:
-        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    digest = sha256_file(output_path)
     print(f"SHA-256: {digest}")
     return digest
 
@@ -90,20 +113,27 @@ def forbidden_domain_violations(model: onnx.ModelProto) -> list[tuple[str, set[s
     return out
 
 
-def assert_release_onnx_compatible_with_official_ort(onnx_path: Path) -> None:
-    """
-    Fail fast if the graph uses operator domains not supported by official ORT
-    on all OpenKara target platforms (see docs/runtime-contract.md).
-    """
-    model = onnx.load(str(onnx_path), load_external_data=True)
+def assert_model_compatible_with_official_ort(
+    model: onnx.ModelProto, *, source: str | Path
+) -> None:
+    """Fail fast if a loaded graph violates the official-ORT runtime contract."""
     violations = forbidden_domain_violations(model)
     if violations:
         lines = [f"  domain={dom!r} ops={sorted(ops)}" for dom, ops in violations]
         raise RuntimeError(
             "ONNX release violates OpenKara runtime contract (forbidden operator domains or ops):\n"
             + "\n".join(lines)
-            + f"\nSee docs/runtime-contract.md. File: {onnx_path}"
+            + f"\nSee docs/runtime-contract.md. File: {source}"
         )
+
+
+def assert_release_onnx_compatible_with_official_ort(onnx_path: Path) -> None:
+    """
+    Fail fast if the graph uses operator domains not supported by official ORT
+    on all OpenKara target platforms (see docs/runtime-contract.md).
+    """
+    model = onnx.load(str(onnx_path), load_external_data=True)
+    assert_model_compatible_with_official_ort(model, source=onnx_path)
 
 
 def make_contract_compliant_session(onnx_path: Path, optimized_model_filepath=None):
