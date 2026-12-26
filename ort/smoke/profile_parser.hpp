@@ -220,38 +220,23 @@ public:
     }
 
 private:
-    bool scan_string_literal(bool* escaped_out = nullptr) {
-        // Assumes s_[pos_] == '"' and validates JSON string escapes while
-        // leaving the input untouched.
+    bool scan_string_literal() {
+        // Assumes s_[pos_] == '"'. Unlike read_string(), this strict scanner
+        // validates escapes because it is used only for skipped nested JSON,
+        // not legacy ORT's unescaped event names.
         ++pos_;
+        const size_t start = pos_;
+        bool escaped = false;
         while (pos_ < s_.size()) {
             const unsigned char c = static_cast<unsigned char>(s_[pos_++]);
-            if (c == '"') return true;
-            if (c < 0x20) return false;
-            if (c != '\\') continue;
-            if (escaped_out) *escaped_out = true;
-            if (pos_ >= s_.size()) return false;
-            const char escape = s_[pos_++];
-            switch (escape) {
-                case '"':
-                case '\\':
-                case '/':
-                case 'b':
-                case 'f':
-                case 'n':
-                case 'r':
-                case 't':
-                    break;
-                case 'u': {
-                    if (pos_ + 4 > s_.size()) return false;
-                    for (int i = 0; i < 4; ++i) {
-                        if (hex_digit_value(s_[pos_ + static_cast<size_t>(i)]) < 0) return false;
-                    }
-                    pos_ += 4;
-                    break;
-                }
-                default:
-                    return false;
+            if (c == '"' || c < 0x20) {
+                if (c != '"') return false;
+                return !escaped || valid_escaped_json_string(s_.substr(start, pos_ - start - 1));
+            }
+            if (c == '\\') {
+                escaped = true;
+                if (pos_ >= s_.size()) break;
+                ++pos_;
             }
         }
         return false;
@@ -318,9 +303,10 @@ private:
                     return {JsonTok::Type::Invalid, s_.substr(start, pos_ - start), escaped};
                 }
                 const std::string_view text = s_.substr(start, pos_ - start - 1);
-                if (escaped && !valid_escaped_json_string(text)) {
-                    return {JsonTok::Type::Invalid, text, true};
-                }
+                // ORT 1.27 writes node names into profiles verbatim rather
+                // than JSON-escaping them. Keep tokenizing unknown escapes in
+                // those ignored strings; json_string_equals never treats an
+                // invalid escape as a cat/provider match.
                 return {JsonTok::Type::String, text, escaped};
             }
             if (c == '\\') {

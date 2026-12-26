@@ -131,6 +131,12 @@ int main() {
         R"([{"cat":"Node","args":{"provider":"CPUExecutionProvider","note":"a\"b\\c"},"other":"}]}"}])"),
         1, "escaped_string_contents");
 
+    // ORT 1.27 writes node names verbatim; an unknown escape in an ignored
+    // event name must not discard otherwise usable provider counts.
+    check_eq(count_cpu_nodes(
+        R"([{"cat":"Node","name":"decoder\projection","args":{"provider":"CPUExecutionProvider"}}])"),
+        1, "legacy_ort_backslash_in_ignored_name");
+
     // Realistic ORT profile excerpt.
     check_eq(count_cpu_nodes(
         R"([
