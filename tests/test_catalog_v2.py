@@ -90,7 +90,7 @@ def test_catalog_io_reads_tar_once_extracts_selection_and_parses_api(tmp_path, m
         archive_path, extract_names={"build-manifest.json"}, parse_ort_api=True
     )
 
-    assert modes == ["r|gz"]
+    assert modes == ["r|"]
     assert inspection.extracted_files == {"build-manifest.json": manifest}
     assert inspection.ort_api_level == 33
     digests = inspection.file_digests
@@ -103,6 +103,36 @@ def test_catalog_io_reads_tar_once_extracts_selection_and_parses_api(tmp_path, m
         "size": len(library),
         "sha256": hashlib.sha256(library).hexdigest(),
     }
+
+
+def test_catalog_io_reads_concatenated_gzip_members(tmp_path):
+    import gzip
+
+    import catalog_io
+
+    tar_buffer = io.BytesIO()
+    with tarfile.open(fileobj=tar_buffer, mode="w") as archive:
+        for name, data in (("first.txt", b"first"), ("second.txt", b"second")):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    tar_bytes = tar_buffer.getvalue()
+    first_entry_bytes = 1024
+
+    def gzip_member(data):
+        out = io.BytesIO()
+        with gzip.GzipFile(fileobj=out, mode="wb", mtime=0) as gz:
+            gz.write(data)
+        return out.getvalue()
+
+    archive_path = tmp_path / "concatenated.tar.gz"
+    archive_path.write_bytes(
+        gzip_member(tar_bytes[:first_entry_bytes])
+        + gzip_member(tar_bytes[first_entry_bytes:])
+    )
+
+    inspection = catalog_io.inspect_archive(archive_path)
+    assert set(inspection.file_digests) == {"first.txt", "second.txt"}
 
 
 def test_catalog_io_reads_zip_members_once_without_extracting_unrequested_files(tmp_path, monkeypatch):

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import tarfile
@@ -168,24 +169,27 @@ def inspect_archive(
     member_count = 0
 
     if path.name.endswith(".tar.gz") or path.suffix == ".tgz":
-        with tarfile.open(path, "r|gz") as archive:
-            for member in archive:
-                member_count += 1
-                name = archive_utils._validate_member_metadata(
-                    member.name, member_count
-                )
-                if member.issym() or member.islnk():
-                    archive_utils._check_link_escape(
-                        member.name, member.linkname, Path(".")
+        # tarfile's built-in "r|gz" reader stops at the first concatenated
+        # gzip member; gzip.open handles the full continuous decompressed stream.
+        with gzip.open(path, "rb") as compressed:
+            with tarfile.open(fileobj=compressed, mode="r|") as archive:
+                for member in archive:
+                    member_count += 1
+                    name = archive_utils._validate_member_metadata(
+                        member.name, member_count
                     )
-                    continue
-                if not member.isfile():
-                    continue
-                stream = archive.extractfile(member)
-                if stream is None:
-                    continue
-                with stream:
-                    inspector.inspect_file(name, member.size, stream)
+                    if member.issym() or member.islnk():
+                        archive_utils._check_link_escape(
+                            member.name, member.linkname, Path(".")
+                        )
+                        continue
+                    if not member.isfile():
+                        continue
+                    stream = archive.extractfile(member)
+                    if stream is None:
+                        continue
+                    with stream:
+                        inspector.inspect_file(name, member.size, stream)
     elif path.suffix in (".zip", ".whl"):
         with zipfile.ZipFile(path, "r") as archive:
             for info in archive.infolist():
