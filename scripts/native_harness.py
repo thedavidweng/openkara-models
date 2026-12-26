@@ -5,6 +5,7 @@ import hashlib
 import os
 import platform
 import subprocess
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -121,15 +122,22 @@ def stream_download_verified(
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + ".part")
+    partial: Path | None = None
     digest = hashlib.sha256()
     size = 0
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response, partial.open("wb") as out:  # noqa: S310
-            while chunk := response.read(chunk_size):
-                out.write(chunk)
-                digest.update(chunk)
-                size += len(chunk)
+        # Each transfer owns an exclusively created staging file. A fixed
+        # sibling path would let concurrent downloads truncate, rename, or
+        # delete one another's partially written model.
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=dest.parent, prefix=f".{dest.name}.", suffix=".part", delete=False,
+        ) as out:
+            partial = Path(out.name)
+            with urllib.request.urlopen(url, timeout=timeout) as response:  # noqa: S310
+                while chunk := response.read(chunk_size):
+                    out.write(chunk)
+                    digest.update(chunk)
+                    size += len(chunk)
         actual = (size, digest.hexdigest())
         if expected_size is not None and size != expected_size:
             raise ValueError(
@@ -142,5 +150,6 @@ def stream_download_verified(
         partial.replace(dest)
         return actual
     except Exception:
-        partial.unlink(missing_ok=True)
+        if partial is not None:
+            partial.unlink(missing_ok=True)
         raise

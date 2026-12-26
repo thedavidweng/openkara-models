@@ -366,7 +366,7 @@ def test_stream_download_verified_mismatch_preserves_existing_file(tmp_path: Pat
             "https://example.test/model.onnx", dest, len(payload), "0" * 64,
         )
     assert dest.read_bytes() == old
-    assert not (tmp_path / "model.onnx.part").exists()
+    assert [p.name for p in tmp_path.iterdir()] == ["model.onnx"]
 
 
 def test_download_model_streams_and_verifies_catalog_size(tmp_path: Path, monkeypatch) -> None:
@@ -385,9 +385,10 @@ def test_download_model_streams_and_verifies_catalog_size(tmp_path: Path, monkey
         "byte_size": 5,
         "archive_digest": "a" * 64,
     }
-    assert run_runtime_benchmarks._download_model(artifact, tmp_path) == tmp_path / "model.onnx"
+    cached = tmp_path / ("a" * 64) / "model.onnx"
+    assert run_runtime_benchmarks._download_model(artifact, tmp_path) == cached
     assert calls == [(
-        "https://example.test/model.onnx", tmp_path / "model.onnx", 5, "a" * 64,
+        "https://example.test/model.onnx", cached, 5, "a" * 64,
     )]
 
 

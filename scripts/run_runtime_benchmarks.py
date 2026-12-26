@@ -99,9 +99,11 @@ def _resolve_model_from_catalog(manifest_path: Path, download_dir: Path,
 
 
 def _download_model(art: dict[str, Any], download_dir: Path) -> Path:
-    download_dir.mkdir(parents=True, exist_ok=True)
-    dest = download_dir / art["filename"]
     expected_sha = art["archive_digest"]
+    # Catalog filenames are stable across releases while their bytes can
+    # change, so the shared cache is keyed by digest as well as filename.
+    dest = download_dir / expected_sha / art["filename"]
+    dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.is_file() and sha256_file(dest)[1] == expected_sha:
         return dest
     print(f"  downloading {art['artifact_id']}...")
