@@ -13,14 +13,9 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
-import json
-import tarfile
-import zipfile
 from pathlib import Path
 
-import archive_utils
-import ort_api_version
+import catalog_io
 from validate_catalog import validate_document
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,57 +26,16 @@ INTEL = "x86_64-apple-darwin"
 
 
 def digest_file(path: Path) -> tuple[int, str]:
-    with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return path.stat().st_size, digest
+    return catalog_io.sha256_file(path)
 
 
 def extracted_digests(path: Path) -> dict[str, dict]:
-    result = {}
-    total_size = 0
-
-    def add(name, stream):
-        nonlocal total_size
-        name = archive_utils._check_traversal(name)
-        if name in result:
-            raise ValueError(f"unsafe or duplicate archive member: {name}")
-        digest = hashlib.sha256()
-        size = 0
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            size += len(chunk)
-            total_size += len(chunk)
-            if total_size > archive_utils.MAX_EXTRACTED_SIZE:
-                raise ValueError("archive exceeds extracted size limit")
-            digest.update(chunk)
-        result[name] = {"size": size, "sha256": digest.hexdigest()}
-
-    if path.suffix in (".zip", ".whl"):
-        with zipfile.ZipFile(path) as archive:
-            members = archive.infolist()
-            if len(members) > archive_utils.MAX_MEMBER_COUNT:
-                raise ValueError("archive exceeds member count limit")
-            for info in members:
-                if not info.is_dir():
-                    with archive.open(info) as stream:
-                        add(info.filename, stream)
-    else:
-        with tarfile.open(path, "r:gz") as archive:
-            members = archive.getmembers()
-            if len(members) > archive_utils.MAX_MEMBER_COUNT:
-                raise ValueError("archive exceeds member count limit")
-            for member in members:
-                archive_utils._check_traversal(member.name)
-                if member.issym() or member.islnk():
-                    archive_utils._check_link_escape(member.name, member.linkname, Path("."))
-                if member.isfile():
-                    with archive.extractfile(member) as stream:
-                        add(member.name, stream)
-    return result
+    return catalog_io.inspect_archive(path).file_digests
 
 
 def _current_release() -> tuple[dict, dict]:
-    pointer = json.loads((ROOT / "catalog/channels/stable-v2.json").read_text())
-    return pointer, json.loads((ROOT / "catalog/releases" / f'{pointer["release_id"]}.json').read_text())
+    pointer = catalog_io.load_json(ROOT / "catalog/channels/stable-v2.json")
+    return pointer, catalog_io.load_json(ROOT / "catalog/releases" / f'{pointer["release_id"]}.json')
 
 
 def intel_download_url() -> str:
@@ -98,22 +52,12 @@ def _intel_runtime(current: dict, intel: Path | None) -> dict:
 
 
 def _archive_ort_api_level(path: Path) -> int | None:
-    if path.suffix == ".zip":
-        with zipfile.ZipFile(path) as archive:
-            for name in archive.namelist():
-                if name.endswith("/include/onnxruntime_c_api.h") or name == "include/onnxruntime_c_api.h":
-                    return ort_api_version.parse_header(archive.read(name).decode("utf-8"))
-    else:
-        with tarfile.open(path, "r:gz") as archive:
-            for member in archive.getmembers():
-                if member.isfile() and (member.name.endswith("/include/onnxruntime_c_api.h") or member.name == "include/onnxruntime_c_api.h"):
-                    with archive.extractfile(member) as stream:
-                        return ort_api_version.parse_header(stream.read().decode("utf-8"))
-    return None
+    return catalog_io.inspect_archive(path, parse_ort_api=True).ort_api_level
 
 
 def _nuget_runtime(template: dict, lock: dict, target: str, path: Path, release_id: str) -> dict:
     size, sha256 = digest_file(path)
+    inspection = catalog_io.inspect_archive(path, parse_ort_api=True)
     version = lock["package"]["version"]
     runtime = copy.deepcopy(template)
     runtime.update({
@@ -122,11 +66,11 @@ def _nuget_runtime(template: dict, lock: dict, target: str, path: Path, release_
         "download_url": f"{RELEASE_BASE}/infra-{release_id}/{path.name}",
         "byte_size": size,
         "archive_digest": sha256,
-        "extracted_file_digests": extracted_digests(path),
+        "extracted_file_digests": inspection.file_digests,
         "upstream": {"project": lock["upstream"]["project"], "tag": lock["upstream"]["tag"], "commit_sha": lock["upstream"]["commit_sha"]},
     })
     runtime["runtime"]["version"] = lock["upstream"]["tag"]
-    api_level = _archive_ort_api_level(path)
+    api_level = inspection.ort_api_level
     if api_level is not None:
         runtime["runtime"]["ort_c_api_level"] = str(api_level)
     runtime.pop("supply_chain", None)
@@ -137,7 +81,7 @@ def _nuget_runtime(template: dict, lock: dict, target: str, path: Path, release_
 def generate(packages: Path, intel: Path | None, release_id: str, created_at: str, producer_commit: str, run_id: str = "manual") -> dict:
     import repackage_nuget_runtime
 
-    lock = json.loads(NUGET_LOCK.read_text())
+    lock = catalog_io.load_json(NUGET_LOCK)
     pointer, current = _current_release()
     models = [copy.deepcopy(m) for m in current["artifacts"]["models"] if not m["deprecation"]["deprecated"]]
     model_ids = [model["artifact_id"] for model in models]
@@ -150,7 +94,7 @@ def generate(packages: Path, intel: Path | None, release_id: str, created_at: st
     for runtime in runtimes:
         runtime["runtime"]["supported_model_artifact_ids"] = model_ids
 
-    plugin_lock = json.loads(PLUGIN_LOCK.read_text())
+    plugin_lock = catalog_io.load_json(PLUGIN_LOCK)
     plugin_version = plugin_lock["package"]["version"]
     plugin_provider = plugin_lock["package"]["provider"]
     plugins = []
@@ -196,7 +140,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     manifest = generate(args.packages, args.intel, args.release_id, args.created_at, args.producer_commit, args.run_id)
-    args.output.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    catalog_io.dump_json(args.output, manifest)
 
 
 if __name__ == "__main__":

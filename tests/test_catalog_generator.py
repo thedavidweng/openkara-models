@@ -216,5 +216,31 @@ class FreshnessTests(unittest.TestCase):
             )
 
 
+class CatalogIoTests(unittest.TestCase):
+    def test_canonical_json_roundtrip_and_file_digest(self):
+        import hashlib
+
+        import catalog_io
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "doc.json"
+            doc = {"z": "é", "a": [1, 2]}
+            expected = (
+                json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            self.assertEqual(catalog_io.canonical_json_bytes(doc), expected)
+            catalog_io.dump_json(path, doc)
+            self.assertEqual(path.read_bytes(), expected)
+            self.assertEqual(catalog_io.load_json(path), doc)
+
+            binary = Path(td) / "asset.bin"
+            payload = b"asset bytes" * 100
+            binary.write_bytes(payload)
+            self.assertEqual(
+                catalog_io.sha256_file(binary),
+                (len(payload), hashlib.sha256(payload).hexdigest()),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

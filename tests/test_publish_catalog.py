@@ -154,6 +154,39 @@ class DryRunTests(unittest.TestCase):
         self.assertIn("integrity verified", out.getvalue())
         self.assertIn("checks asset integrity only", out.getvalue())
 
+    def test_verify_manifest_queries_shared_release_assets_once(self):
+        manifest_path = ROOT_DIR / "catalog" / "releases" / "2026-12-11-001.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["artifacts"]["plugins"] = []
+        artifact_count = 0
+        for kind in ("models", "runtimes", "bundles"):
+            for art in manifest.get("artifacts", {}).get(kind, []):
+                artifact_count += 1
+                fname = art["download_url"].rsplit("/", 1)[-1]
+                art["download_url"] = (
+                    "https://github.com/thedavidweng/openkara-models/releases/download/"
+                    f"shared-tag/{fname}"
+                )
+        self.assertGreaterEqual(artifact_count, 4)
+        assets = _asset_response_for_manifest(manifest)
+        self.assertEqual(len(assets), 1)
+        shas = _download_shas_for_manifest(manifest)
+        calls = []
+
+        def fake_release_assets(repo, tag):
+            calls.append((repo, tag))
+            return assets[(repo, tag)]
+
+        def fake_download_sha256(repo, tag, asset_name):
+            return shas.get((repo, tag, asset_name))
+
+        with mock.patch.object(pub, "_release_assets", fake_release_assets):
+            with mock.patch.object(pub, "_download_asset_sha256", fake_download_sha256):
+                errors = pub._verify_manifest(manifest)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(calls, list(assets))
+
     def test_stable_execute_rejects_frozen_pointer_before_network_or_writes(self):
         with mock.patch.object(pub, "_gh") as gh:
             code, _, err = _run_main_in_process(

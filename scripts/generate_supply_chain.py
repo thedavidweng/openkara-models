@@ -33,45 +33,28 @@ from __future__ import annotations
 
 import argparse
 import copy
-import hashlib
 import json
 import sys
 from pathlib import Path
 from typing import Any
+
+import archive_utils
+import catalog_io
 
 ROOT = Path(__file__).resolve().parents[1]
 SC_DIR = ROOT / "catalog" / "supply-chain"
 SPECS_DIR = ROOT / "catalog" / "specs"
 LICENSE_PATH = ROOT / "LICENSE"
 
-SPDX_SCHEMA = "https://spdx.org/schema/spdx-schema.json"
 SPDX_VERSION = "SPDX-2.3"
 GENERATOR_VERSION = 2
-
-
-def _sha256_bytes(b: bytes) -> str:
-    return hashlib.sha256(b).hexdigest()
-
-
-def _dump_json(path: Path, doc: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=2, sort_keys=True, ensure_ascii=False)
-        fh.write("\n")
-
-
-def _dump_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as fh:
-        fh.write(text)
 
 
 def _load_spec(release_id: str) -> tuple[Path, dict[str, Any]]:
     path = SPECS_DIR / f"{release_id}.spec.json"
     if not path.is_file():
         raise FileNotFoundError(f"spec not found: {path}")
-    with path.open("r", encoding="utf-8") as fh:
-        return path, json.load(fh)
+    return path, catalog_io.load_json(path)
 
 
 def _build_sbom(spec: dict[str, Any], release_id: str) -> dict[str, Any]:
@@ -223,20 +206,24 @@ def main() -> int:
     out_dir = SC_DIR / args.release
     out_dir.mkdir(parents=True, exist_ok=True)
     sbom_bytes = json.dumps(sbom, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    sbom_sha256 = archive_utils.sha256_bytes(sbom_bytes)
     (out_dir / "sbom.spdx.json").write_bytes(sbom_bytes)
 
     # 2. LICENSE copy
     license_bytes = LICENSE_PATH.read_bytes()
+    license_sha256 = archive_utils.sha256_bytes(license_bytes)
     (out_dir / "LICENSE").write_bytes(license_bytes)
 
     # 3. NOTICE
     notice_text = _build_notice(spec, args.release)
     notice_bytes = notice_text.encode("utf-8")
+    notice_sha256 = archive_utils.sha256_bytes(notice_bytes)
     (out_dir / "NOTICE").write_bytes(notice_bytes)
 
     # 4. Provenance
     prov = _build_provenance(spec, args.release)
     prov_bytes = json.dumps(prov, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    prov_sha256 = archive_utils.sha256_bytes(prov_bytes)
     (out_dir / "provenance.json").write_bytes(prov_bytes)
 
     # Build supply_chain refs. URLs are immutable GitHub release-asset URLs
@@ -247,16 +234,16 @@ def main() -> int:
     base = f"https://github.com/{repo}/releases/download/infra-{args.release}"
     supply_chain = {
         "sbom": _ref(
-            f"{base}/sbom.spdx.json", len(sbom_bytes), _sha256_bytes(sbom_bytes), "spdx-json"
+            f"{base}/sbom.spdx.json", len(sbom_bytes), sbom_sha256, "spdx-json"
         ),
         "license": _ref(
-            f"{base}/LICENSE", len(license_bytes), _sha256_bytes(license_bytes), "license-file"
+            f"{base}/LICENSE", len(license_bytes), license_sha256, "license-file"
         ),
         "notice": _ref(
-            f"{base}/NOTICE", len(notice_bytes), _sha256_bytes(notice_bytes), "notice-file"
+            f"{base}/NOTICE", len(notice_bytes), notice_sha256, "notice-file"
         ),
         "provenance": _ref(
-            f"{base}/provenance.json", len(prov_bytes), _sha256_bytes(prov_bytes), "commit-provenance"
+            f"{base}/provenance.json", len(prov_bytes), prov_sha256, "commit-provenance"
         ),
     }
 
@@ -269,13 +256,13 @@ def main() -> int:
     for kind in ("models", "runtimes", "bundles"):
         for art in new_spec.get("artifacts", {}).get(kind, []):
             art["supply_chain"] = supply_chain
-    _dump_json(spec_path, new_spec)
+    catalog_io.dump_json(spec_path, new_spec)
 
     print(f"OK: supply-chain records for {args.release} in {out_dir}")
-    print(f"  sbom:        {len(sbom_bytes)} bytes  sha256 {_sha256_bytes(sbom_bytes)[:12]}...")
-    print(f"  license:     {len(license_bytes)} bytes  sha256 {_sha256_bytes(license_bytes)[:12]}...")
-    print(f"  notice:      {len(notice_bytes)} bytes  sha256 {_sha256_bytes(notice_bytes)[:12]}...")
-    print(f"  provenance:  {len(prov_bytes)} bytes  sha256 {_sha256_bytes(prov_bytes)[:12]}...")
+    print(f"  sbom:        {len(sbom_bytes)} bytes  sha256 {sbom_sha256[:12]}...")
+    print(f"  license:     {len(license_bytes)} bytes  sha256 {license_sha256[:12]}...")
+    print(f"  notice:      {len(notice_bytes)} bytes  sha256 {notice_sha256[:12]}...")
+    print(f"  provenance:  {len(prov_bytes)} bytes  sha256 {prov_sha256[:12]}...")
     print(f"  spec updated: {spec_path}")
     return 0
 

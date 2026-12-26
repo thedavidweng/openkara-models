@@ -61,6 +61,81 @@ def test_catalog_generation_rejects_escaping_archive_link(tmp_path):
         extracted_digests(archive_path)
 
 
+def test_catalog_io_reads_tar_once_extracts_selection_and_parses_api(tmp_path, monkeypatch):
+    import catalog_io
+
+    archive_path = tmp_path / "runtime.tar.gz"
+    library = b"library bytes" * 1000
+    manifest = b'{"ok": true}\n'
+    header = b"#define ORT_API_VERSION 33\n"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        for name, data in (
+            ("pkg/lib/libonnxruntime.so", library),
+            ("./build-manifest.json", manifest),
+            ("pkg/include/onnxruntime_c_api.h", header),
+        ):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+
+    real_open = tarfile.open
+    modes = []
+
+    def counting_open(*args, **kwargs):
+        modes.append(args[1] if len(args) > 1 else kwargs.get("mode", "r"))
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(tarfile, "open", counting_open)
+    inspection = catalog_io.inspect_archive(
+        archive_path, extract_names={"build-manifest.json"}, parse_ort_api=True
+    )
+
+    assert modes == ["r|gz"]
+    assert inspection.extracted_files == {"build-manifest.json": manifest}
+    assert inspection.ort_api_level == 33
+    digests = inspection.file_digests
+    assert set(digests) == {
+        "pkg/lib/libonnxruntime.so",
+        "build-manifest.json",
+        "pkg/include/onnxruntime_c_api.h",
+    }
+    assert digests["pkg/lib/libonnxruntime.so"] == {
+        "size": len(library),
+        "sha256": hashlib.sha256(library).hexdigest(),
+    }
+
+
+def test_catalog_io_reads_zip_members_once_without_extracting_unrequested_files(tmp_path, monkeypatch):
+    import zipfile
+
+    import catalog_io
+
+    archive_path = tmp_path / "runtime.zip"
+    library = b"dll bytes" * 1000
+    header = b"#define ORT_API_VERSION 32\n"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("pkg/lib/onnxruntime.dll", library)
+        archive.writestr("pkg/include/onnxruntime_c_api.h", header)
+
+    real_open = zipfile.ZipFile.open
+    opened = []
+
+    def counting_open(self, member, *args, **kwargs):
+        opened.append(member.filename)
+        return real_open(self, member, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", counting_open)
+    inspection = catalog_io.inspect_archive(archive_path, parse_ort_api=True)
+
+    assert sorted(opened) == [
+        "pkg/include/onnxruntime_c_api.h",
+        "pkg/lib/onnxruntime.dll",
+    ]
+    assert inspection.extracted_files == {}
+    assert inspection.ort_api_level == 32
+    assert inspection.file_digests["pkg/lib/onnxruntime.dll"]["size"] == len(library)
+
+
 def test_v2_pointer_advances_without_modifying_legacy_pointer(tmp_path, monkeypatch):
     channels = tmp_path / "channels"
     channels.mkdir()

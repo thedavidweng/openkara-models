@@ -32,11 +32,12 @@ CI freshness guard::
 from __future__ import annotations
 
 import argparse
-import hashlib
 import io
 import json
+import os
 import sys
 import tarfile
+import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,51 +49,43 @@ PACKAGES_DIR = ROOT / "ort" / "packages"
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import archive_utils  # noqa: E402
+import catalog_io  # noqa: E402
 
 SPDX_VERSION = "SPDX-2.3"
-SPDX_SCHEMA = "https://spdx.org/schema/spdx-schema.json"
-
-
-def _sha256_bytes(b: bytes) -> str:
-    return hashlib.sha256(b).hexdigest()
-
-
-def _sha256_file(path: Path) -> tuple[int, str]:
-    h = hashlib.sha256()
-    size = 0
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-            size += len(chunk)
-    return size, h.hexdigest()
 
 
 def _load_lock() -> dict[str, Any]:
-    with LOCK_PATH.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
-
-
-def _read_archive(archive: Path) -> dict[str, bytes]:
-    return archive_utils.safe_read_archive(archive)
+    return catalog_io.load_json(LOCK_PATH)
 
 
 def _write_tar(archive: Path, files: dict[str, bytes], fixed_timestamp: int = 315532800) -> None:
     import gzip
-    buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", mtime=fixed_timestamp, filename="") as gz:
-        with tarfile.open(fileobj=gz, mode="w") as tar:
-            for name in sorted(files):
-                data = files[name]
-                info = tarfile.TarInfo(name=name)
-                info.size = len(data)
-                info.mtime = fixed_timestamp
-                info.mode = 0o644
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
-                tar.addfile(info, io.BytesIO(data))
-    archive.write_bytes(buf.getvalue())
+
+    mode = archive.stat().st_mode & 0o777 if archive.exists() else 0o644
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{archive.name}.", suffix=".tmp", dir=archive.parent
+    )
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "wb") as raw:
+            with gzip.GzipFile(fileobj=raw, mode="wb", mtime=fixed_timestamp, filename="") as gz:
+                with tarfile.open(fileobj=gz, mode="w") as tar:
+                    for name in sorted(files):
+                        data = files[name]
+                        info = tarfile.TarInfo(name=name)
+                        info.size = len(data)
+                        info.mtime = fixed_timestamp
+                        info.mode = 0o644
+                        info.uid = 0
+                        info.gid = 0
+                        info.uname = ""
+                        info.gname = ""
+                        tar.addfile(info, io.BytesIO(data))
+        os.chmod(temp_path, mode)
+        os.replace(temp_path, archive)
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        raise
 
 
 def _write_zip(archive: Path, files: dict[str, bytes], fixed_timestamp: int = 315532800) -> None:
@@ -151,7 +144,6 @@ def _build_sbom(
             "primaryPackagePurpose": "SOURCE",
         })
     # The runtime archive itself.
-    archive_name = archive.name
     packages.append({
         "name": f"onnxruntime-openkara-{target}",
         "SPDXID": "SPDXRef-Package-Runtime-Archive",
@@ -260,28 +252,20 @@ def _build_provenance(
 
 def generate_for_archive(archive: Path, lock: dict[str, Any]) -> dict[str, Any]:
     """Generate + inject SBOM + provenance into a runtime archive. Returns a summary."""
-    files = _read_archive(archive)
+    files = archive_utils.safe_read_archive(archive)
     if "build-manifest.json" not in files:
         raise FileNotFoundError(f"{archive.name}: missing build-manifest.json")
     build_manifest = json.loads(files["build-manifest.json"])
 
-    # Parse target from archive name.
-    base = archive.name
-    if base.endswith(".tar.gz"):
-        base = base[:-7]
-    elif base.endswith(".zip"):
-        base = base[:-4]
-    segments = base.split("-openkara-")
-    if len(segments) != 2:
-        raise ValueError(f"cannot parse target from {archive.name}")
-    target = segments[1].removesuffix("-reduced")
-
-    archive_size, archive_sha = _sha256_file(archive)
+    target, _, _, _ = catalog_io.parse_runtime_archive_target(archive.name)
+    archive_size, archive_sha = catalog_io.sha256_file(archive)
 
     sbom = _build_sbom(lock, archive, archive_sha, archive_size, target, build_manifest)
     sbom_bytes = json.dumps(sbom, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    sbom_sha256 = archive_utils.sha256_bytes(sbom_bytes)
     prov = _build_provenance(lock, archive, archive_sha, archive_size, target, build_manifest)
     prov_bytes = json.dumps(prov, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    prov_sha256 = archive_utils.sha256_bytes(prov_bytes)
 
     files["sbom.spdx.json"] = sbom_bytes
     files["provenance.json"] = prov_bytes
@@ -289,27 +273,24 @@ def generate_for_archive(archive: Path, lock: dict[str, Any]) -> dict[str, Any]:
     # Update build manifest to reference the supply-chain files.
     manifest_files = build_manifest.setdefault("files", {})
     manifest_files["sbom.spdx.json"] = {
-        "size": len(sbom_bytes), "sha256": _sha256_bytes(sbom_bytes),
+        "size": len(sbom_bytes), "sha256": sbom_sha256,
     }
     manifest_files["provenance.json"] = {
-        "size": len(prov_bytes), "sha256": _sha256_bytes(prov_bytes),
+        "size": len(prov_bytes), "sha256": prov_sha256,
     }
     build_manifest["supply_chain"] = {
         "sbom": {
             "path": "sbom.spdx.json",
             "size": len(sbom_bytes),
-            "sha256": _sha256_bytes(sbom_bytes),
+            "sha256": sbom_sha256,
         },
         "provenance": {
             "path": "provenance.json",
             "size": len(prov_bytes),
-            "sha256": _sha256_bytes(prov_bytes),
+            "sha256": prov_sha256,
         },
     }
-    files["build-manifest.json"] = (
-        json.dumps(build_manifest, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        + b"\n"
-    )
+    files["build-manifest.json"] = catalog_io.canonical_json_bytes(build_manifest)
 
     # Rewrite the archive deterministically.
     if archive.name.endswith(".tar.gz"):

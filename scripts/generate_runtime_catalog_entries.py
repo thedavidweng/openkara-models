@@ -34,7 +34,6 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
@@ -43,37 +42,11 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 LOCK_PATH = ROOT / "ort" / "source-lock.json"
 PACKAGES_DIR = ROOT / "ort" / "packages"
-SPECS_DIR = ROOT / "catalog" / "specs"
 RELEASES_DIR = ROOT / "catalog" / "releases"
 GENERATOR_VERSION = "openkara.runtime-catalog-entries/v1"
 
 sys.path.insert(0, str(ROOT / "scripts"))
-import archive_utils  # noqa: E402
-
-
-def _sha256_file(path: Path) -> tuple[int, str]:
-    h = hashlib.sha256()
-    size = 0
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-            size += len(chunk)
-    return size, h.hexdigest()
-
-
-def _read_archive(archive: Path) -> dict[str, bytes]:
-    return archive_utils.safe_read_archive(archive)
-
-
-def _archive_file_digests(files: dict[str, bytes]) -> dict[str, dict[str, Any]]:
-    """Size + SHA-256 of every packed member, keyed by archive-relative path."""
-    return {
-        path: {
-            "sha256": hashlib.sha256(payload).hexdigest(),
-            "size": len(payload),
-        }
-        for path, payload in sorted(files.items())
-    }
+import catalog_io  # noqa: E402
 
 
 def _assert_manifest_matches_archive(
@@ -99,33 +72,7 @@ def _assert_manifest_matches_archive(
 
 def _parse_target(archive_name: str) -> tuple[str, str, str, bool]:
     """Return (target_triple, arch, os, is_reduced) from an archive name."""
-    base = archive_name
-    if base.endswith(".tar.gz"):
-        base = base[:-7]
-    elif base.endswith(".zip"):
-        base = base[:-4]
-    segments = base.split("-openkara-")
-    if len(segments) != 2:
-        raise ValueError(f"cannot parse target from {archive_name}")
-    target = segments[1]
-    is_reduced = target.endswith("-reduced")
-    if is_reduced:
-        target = target[: -len("-reduced")]
-    if "darwin" in target:
-        os_name = "macos"
-    elif "linux" in target:
-        os_name = "linux"
-    elif "windows" in target:
-        os_name = "windows"
-    else:
-        raise ValueError(f"unknown OS in target: {target}")
-    if target.startswith("aarch64"):
-        arch = "aarch64"
-    elif target.startswith("x86_64"):
-        arch = "x86_64"
-    else:
-        raise ValueError(f"unknown arch in target: {target}")
-    return target, arch, os_name, is_reduced
+    return catalog_io.parse_runtime_archive_target(archive_name)
 
 
 def _resolve_compatible_models(release_id: str | None, target: str) -> list[str]:
@@ -136,7 +83,7 @@ def _resolve_compatible_models(release_id: str | None, target: str) -> list[str]
     manifest_path = RELEASES_DIR / f"{release_id}.json"
     if not manifest_path.is_file():
         return []
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = catalog_io.load_json(manifest_path)
     compat = manifest.get("compatibility", [])
     # Find runtime artifact IDs for this target, then their compatible models.
     runtime_ids = {
@@ -158,13 +105,15 @@ def _build_entry(
 ) -> dict[str, Any]:
     target, arch, os_name, is_reduced = _parse_target(archive.name)
     target_config = lock["targets"][target]
-    files = _read_archive(archive)
-    if "build-manifest.json" not in files:
+    inspection = catalog_io.inspect_archive(
+        archive, extract_names={"build-manifest.json"}
+    )
+    if "build-manifest.json" not in inspection.extracted_files:
         raise FileNotFoundError(f"{archive.name}: missing build-manifest.json")
-    manifest = json.loads(files["build-manifest.json"])
+    manifest = json.loads(inspection.extracted_files["build-manifest.json"])
     build_meta = manifest.get("build", {})
 
-    archive_size, archive_sha = _sha256_file(archive)
+    archive_size, archive_sha = catalog_io.sha256_file(archive)
 
     # Per-file digests describe what the archive actually ships, so they are
     # derived from the archive itself rather than from the build manifest's
@@ -172,7 +121,7 @@ def _build_entry(
     # undeclared members would refuse an otherwise valid package. The
     # manifest's own entries are cross-checked against the packed bytes so a
     # packing bug still fails here rather than at install time.
-    file_digests = _archive_file_digests(files)
+    file_digests = dict(sorted(inspection.file_digests.items()))
     _assert_manifest_matches_archive(archive.name, manifest.get("files", {}), file_digests)
 
     # Supply chain refs from the build manifest.
@@ -282,7 +231,7 @@ def main() -> int:
                         help="Output JSON path.")
     args = parser.parse_args()
 
-    lock = json.loads(LOCK_PATH.read_text(encoding="utf-8"))
+    lock = catalog_io.load_json(LOCK_PATH)
     archives = sorted(PACKAGES_DIR.glob("*.tar.gz")) + sorted(PACKAGES_DIR.glob("*.zip"))
     if not archives:
         print("No archives found in ort/packages/", file=sys.stderr)
@@ -302,7 +251,7 @@ def main() -> int:
         "release_id": args.release,
         "runtimes": entries,
     }
-    args.output.write_text(json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
+    catalog_io.dump_json(args.output, doc)
     print(f"\nOK: {len(entries)} runtime entries written to {args.output}")
     return 0
 
