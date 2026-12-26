@@ -149,6 +149,33 @@ def test_build_entry_full(tmp_path: Path) -> None:
     assert digests["libonnxruntime.so"]["sha256"] == hashlib.sha256(b"x" * 100).hexdigest()
 
 
+def test_build_entry_requests_only_build_manifest_bytes(tmp_path: Path, monkeypatch) -> None:
+    sys.path.insert(0, str(SCRIPTS))
+    import catalog_io
+    import generate_runtime_catalog_entries as gen
+
+    archive = tmp_path / "onnxruntime-1.27.1-openkara-x86_64-unknown-linux-gnu.tar.gz"
+    payloads = {"libonnxruntime.so": b"x" * 100}
+    _make_archive(archive, {
+        **payloads,
+        "build-manifest.json": json.dumps(
+            _make_build_manifest(files=_declare(payloads)), sort_keys=True
+        ).encode(),
+    })
+    real_inspect = catalog_io.inspect_archive
+    calls = []
+
+    def spy(path, **kwargs):
+        calls.append(kwargs)
+        return real_inspect(path, **kwargs)
+
+    monkeypatch.setattr(catalog_io, "inspect_archive", spy)
+    lock = json.loads((ROOT / "ort" / "source-lock.json").read_text())
+    gen._build_entry(archive, lock, None, [])
+
+    assert calls == [{"extract_names": {"build-manifest.json"}}]
+
+
 def test_build_entry_reduced(tmp_path: Path) -> None:
     sys.path.insert(0, str(SCRIPTS))
     import generate_runtime_catalog_entries as gen

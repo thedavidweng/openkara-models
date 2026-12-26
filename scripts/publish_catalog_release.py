@@ -50,6 +50,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import catalog_io  # noqa: E402
 from validate_catalog import validate_document  # noqa: E402
 
 RELEASES_DIR = ROOT / "catalog" / "releases"
@@ -58,16 +59,11 @@ SC_DIR = ROOT / "catalog" / "supply-chain"
 
 
 def _load(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
+    return catalog_io.load_json(path)
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return catalog_io.sha256_file(path)[1]
 
 
 def _gh(args: list[str], *, check: bool = True, capture: bool = True) -> subprocess.CompletedProcess:
@@ -201,7 +197,26 @@ def _verify_manifest(manifest: dict[str, Any]) -> list[str]:
             )
 
     # Verify every referenced artifact asset URL resolves to an existing
-    # GitHub release asset whose SHA-256 matches the manifest.
+    # GitHub release asset whose SHA-256 matches the manifest. Release asset
+    # lists are shared by many artifacts, so query each release once and use
+    # constant-time name lookups thereafter.
+    asset_cache: dict[tuple[str, str], dict[str, dict[str, Any]] | None] = {}
+
+    def release_asset_map(repo: str, tag: str) -> dict[str, dict[str, Any]] | None:
+        key = (repo, tag)
+        if key not in asset_cache:
+            assets = _release_assets(repo, tag)
+            if assets is None:
+                asset_cache[key] = None
+            else:
+                by_name: dict[str, dict[str, Any]] = {}
+                for item in assets:
+                    name = item.get("name")
+                    if isinstance(name, str):
+                        by_name[name] = item
+                asset_cache[key] = by_name
+        return asset_cache[key]
+
     for kind in ("models", "runtimes", "bundles"):
         for art in manifest.get("artifacts", {}).get(kind, []):
             aid = art.get("artifact_id", "<unknown>")
@@ -211,12 +226,12 @@ def _verify_manifest(manifest: dict[str, Any]) -> list[str]:
                 errors.append(f"{aid}: download_url is not a GitHub release URL: {url}")
                 continue
             repo, tag = parsed
-            assets = _release_assets(repo, tag)
+            assets = release_asset_map(repo, tag)
             if assets is None:
                 errors.append(f"{aid}: cannot query release {tag} in {repo}")
                 continue
             fname = url.rsplit("/", 1)[-1]
-            asset = _find_asset_by_name(assets, fname)
+            asset = assets.get(fname)
             if asset is None:
                 errors.append(f"{aid}: asset {fname} not found in release {tag} of {repo}")
                 continue
@@ -315,9 +330,7 @@ def _advance_channel_pointer(
 
     CHANNELS_DIR.mkdir(parents=True, exist_ok=True)
     target_pointer = CHANNELS_DIR / f"{channel}.json"
-    with target_pointer.open("w", encoding="utf-8") as fh:
-        json.dump(pointer, fh, indent=2, sort_keys=True, ensure_ascii=False)
-        fh.write("\n")
+    catalog_io.dump_json(target_pointer, pointer)
     return []
 
 

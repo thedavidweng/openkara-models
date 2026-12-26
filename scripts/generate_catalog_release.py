@@ -39,7 +39,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -47,6 +46,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import catalog_io  # noqa: E402
 from catalog_model import (  # noqa: E402
     CatalogIntegrityError,
     assert_generations_monotonic,
@@ -55,10 +55,6 @@ from validate_catalog import validate_document  # noqa: E402
 
 CATALOG_DIR = ROOT / "catalog"
 RELEASES_DIR = CATALOG_DIR / "releases"
-CHANNELS_DIR = CATALOG_DIR / "channels"
-
-_GH_RELEASE_TAG_RE = re.compile(r"/releases/download/([A-Za-z0-9_.-]+)/")
-
 
 # --------------------------------------------------------------------------- #
 # Helpers
@@ -66,32 +62,11 @@ _GH_RELEASE_TAG_RE = re.compile(r"/releases/download/([A-Za-z0-9_.-]+)/")
 
 
 def _sha256_file(path: Path) -> tuple[int, str]:
-    h = hashlib.sha256()
-    size = 0
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-            size += len(chunk)
-    return size, h.hexdigest()
-
-
-def _dump_json(path: Path, doc: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=2, sort_keys=True, ensure_ascii=False)
-        fh.write("\n")
+    return catalog_io.sha256_file(path)
 
 
 def _load_json(path: Path) -> dict[str, Any]:
-    with path.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
-
-
-def _release_tag_from_url(url: str) -> str:
-    m = _GH_RELEASE_TAG_RE.search(url)
-    if m:
-        return m.group(1)
-    return ""
+    return catalog_io.load_json(path)
 
 
 # --------------------------------------------------------------------------- #
@@ -307,7 +282,6 @@ def main() -> int:
     spec_dir = spec_path.parent
 
     releases_dir = args.catalog_dir / "releases"
-    channels_dir = args.catalog_dir / "channels"
 
     try:
         manifest = _build_manifest(spec, spec_dir)
@@ -329,9 +303,7 @@ def main() -> int:
     release_path = releases_dir / f"{release_id}.json"
 
     # Serialize once to get canonical bytes, then guard against contradictions.
-    manifest_bytes = (
-        json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    ).encode("utf-8")
+    manifest_bytes = catalog_io.canonical_json_bytes(manifest)
 
     try:
         _guard_against_contradictory_releases(
@@ -346,9 +318,9 @@ def main() -> int:
         return 1
 
     # Write the immutable manifest.
-    _dump_json(release_path, manifest)
-    manifest_size = release_path.stat().st_size
-    _, manifest_sha = _sha256_file(release_path)
+    catalog_io.dump_json(release_path, manifest)
+    manifest_size = len(manifest_bytes)
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
 
     # Validate the candidate pointer shape but DO NOT write the stable pointer.
     # The stable pointer is advanced only by publish_catalog_release.py after

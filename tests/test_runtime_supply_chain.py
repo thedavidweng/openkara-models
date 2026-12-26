@@ -110,6 +110,25 @@ def test_generate_injects_sbom_and_provenance(tmp_path: Path) -> None:
     assert "provenance.json" in bm["files"]
 
 
+def test_write_tar_replaces_archive_deterministically_and_cleans_temp_file(tmp_path: Path) -> None:
+    sys.path.insert(0, str(SCRIPTS))
+    import generate_runtime_supply_chain as gen
+
+    archive = tmp_path / "onnxruntime-1.27.1-openkara-x86_64-unknown-linux-gnu.tar.gz"
+    files = {
+        "libonnxruntime.so": b"x" * 100,
+        "build-manifest.json": b"{}\n",
+    }
+    gen._write_tar(archive, files)
+    first = archive.read_bytes()
+    assert first
+    assert (archive.stat().st_mode & 0o077) == 0
+    gen._write_tar(archive, files)
+    assert archive.read_bytes() == first
+    assert [path.name for path in tmp_path.iterdir()] == [archive.name]
+    assert "libonnxruntime.so" in _read_archive(archive)
+
+
 def test_generate_reduced_archive_target(tmp_path: Path) -> None:
     sys.path.insert(0, str(SCRIPTS))
     import generate_runtime_supply_chain as gen
