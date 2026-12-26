@@ -27,12 +27,15 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
+import os
 import re
 import sys
 import tempfile
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +51,14 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _FINGERPRINT_RE = re.compile(r"^[0-9A-Fa-f]{64}$")
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+@dataclass(frozen=True)
+class _VerifiedMember:
+    data: bytes
+    size: int
+    sha256: str
+    source: str
 
 
 def load_lock(path: Path = LOCK_PATH) -> dict:
@@ -153,8 +164,7 @@ def archive_name(lock: dict, target: str) -> str:
     return f"onnxruntime-{version}-openkara-{target}.{extension}"
 
 
-def read_member(package: zipfile.ZipFile, lock: dict, name: str) -> bytes:
-    """Read one package member and require its locked size and SHA-256."""
+def _read_member_verified(package: zipfile.ZipFile, lock: dict, name: str) -> _VerifiedMember:
     expected = lock["members"].get(name)
     if expected is None:
         raise ValueError(f"{name}: not pinned in ort/nuget-lock.json")
@@ -165,7 +175,12 @@ def read_member(package: zipfile.ZipFile, lock: dict, name: str) -> bytes:
     team = expected.get("apple_team_id")
     if team and f"Developer ID Application: Microsoft Corporation ({team})".encode() not in data:
         raise ValueError(f"{name}: missing Microsoft Developer ID signature ({team})")
-    return data
+    return _VerifiedMember(data=data, size=actual["size"], sha256=actual["sha256"], source=name)
+
+
+def read_member(package: zipfile.ZipFile, lock: dict, name: str) -> bytes:
+    """Read one package member and require its locked size and SHA-256."""
+    return _read_member_verified(package, lock, name).data
 
 
 def _headers(package: zipfile.ZipFile, lock: dict) -> dict[str, bytes]:
@@ -181,26 +196,53 @@ def _headers(package: zipfile.ZipFile, lock: dict) -> dict[str, bytes]:
     return {name: read(name) for name in names}
 
 
-def stage_target(package: zipfile.ZipFile, lock: dict, target: str, staging: Path) -> Path:
-    """Write the canonical archive tree for ``target`` under ``staging``."""
+class _SharedPackageAssets:
+    """Verified package members and metadata shared by every repackaged target."""
+
+    def __init__(self, package: zipfile.ZipFile, lock: dict):
+        self.commit_timestamp = _ort_commit_timestamp(lock)
+        self.common: dict[str, _VerifiedMember] = {}
+        for dest, source in lock["common"].items():
+            if dest != "include":
+                self.common[dest] = _read_member_verified(package, lock, source)
+        self.headers = self._read_headers(package, lock)
+        self.api_version = ort_api_version.parse_header(
+            self.headers["onnxruntime_c_api.h"].data.decode("utf-8")
+        )
+
+    @staticmethod
+    def _read_headers(package: zipfile.ZipFile, lock: dict) -> dict[str, _VerifiedMember]:
+        include = lock["common"]["include"]
+        cache: dict[str, _VerifiedMember] = {}
+
+        def read(name: str) -> bytes:
+            if name not in cache:
+                cache[name] = _read_member_verified(package, lock, f"{include}/{name}")
+            return cache[name].data
+
+        names = ort_api_version.required_headers(read("onnxruntime_c_api.h"), read)
+        return {name: cache[name] for name in names}
+
+
+def _stage_target(
+    package: zipfile.ZipFile,
+    lock: dict,
+    target: str,
+    staging: Path,
+    assets: _SharedPackageAssets,
+) -> Path:
     config = lock["targets"][target]
     payload = staging / config["root"]
-    files: dict[str, tuple[bytes, str]] = {}
-    for dest, source in lock["common"].items():
-        if dest != "include":
-            files[dest] = (read_member(package, lock, source), source)
-    include = lock["common"]["include"]
-    headers = _headers(package, lock)
-    api_version = ort_api_version.parse_header(headers["onnxruntime_c_api.h"].decode("utf-8"))
-    for name, data in headers.items():
-        files[f"include/{name}"] = (data, f"{include}/{name}")
+    files: dict[str, _VerifiedMember] = dict(assets.common)
+    for name, member in assets.headers.items():
+        files[f"include/{name}"] = member
     for dest, source in config["files"].items():
-        files[dest] = (read_member(package, lock, source), source)
+        files[dest] = _read_member_verified(package, lock, source)
 
-    for rel, (data, _source) in files.items():
+    for rel, member in files.items():
         path = payload / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        path.write_bytes(member.data)
     for rel, link in config["symlinks"].items():
         (payload / rel).symlink_to(link)
 
@@ -208,11 +250,11 @@ def stage_target(package: zipfile.ZipFile, lock: dict, target: str, staging: Pat
         "schema_version": "openkara.ort-nuget-repackage/v1",
         "target": target,
         "upstream": lock["upstream"],
-        "c_api_level": {"ort_api_version": api_version},
+        "c_api_level": {"ort_api_version": assets.api_version},
         "nuget": {key: lock["package"][key] for key in ("id", "version", "url", "size", "sha256", "signers")},
         "files": {
-            rel: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "source": source}
-            for rel, (data, source) in sorted(files.items())
+            rel: {"size": member.size, "sha256": member.sha256, "source": member.source}
+            for rel, member in sorted(files.items())
         },
         "symlinks": dict(sorted(config["symlinks"].items())),
     }
@@ -220,19 +262,48 @@ def stage_target(package: zipfile.ZipFile, lock: dict, target: str, staging: Pat
     return payload
 
 
+def stage_target(package: zipfile.ZipFile, lock: dict, target: str, staging: Path) -> Path:
+    """Write the canonical archive tree for ``target`` under ``staging``."""
+    return _stage_target(package, lock, target, staging, _SharedPackageAssets(package, lock))
+
+
+def _write_archive(lock: dict, target: str, archive: Path, staging: Path, timestamp: int) -> None:
+    if lock["targets"][target]["archive_format"] == "zip":
+        _make_zip(archive, staging, timestamp)
+    else:
+        _make_tar(archive, staging, timestamp)
+
+
 def repackage(nupkg: Path, lock: dict, targets: list[str], output: Path) -> dict[str, Path]:
     output.mkdir(parents=True, exist_ok=True)
     archives = {}
     with zipfile.ZipFile(nupkg) as package, tempfile.TemporaryDirectory() as tmp:
+        assets = _SharedPackageAssets(package, lock)
+        staged: list[tuple[str, Path, Path]] = []
         for target in targets:
             staging = Path(tmp) / target
-            stage_target(package, lock, target, staging)
-            archive = output / archive_name(lock, target)
-            if lock["targets"][target]["archive_format"] == "zip":
-                _make_zip(archive, staging, _ort_commit_timestamp(lock))
-            else:
-                _make_tar(archive, staging, _ort_commit_timestamp(lock))
-            archives[target] = archive
+            _stage_target(package, lock, target, staging, assets)
+            staged.append((target, staging, output / archive_name(lock, target)))
+
+        unique_targets = len({target for target, _staging, _archive in staged}) == len(staged)
+        if len(staged) == 1 or not unique_targets:
+            for target, staging, archive in staged:
+                _write_archive(lock, target, archive, staging, assets.commit_timestamp)
+                archives[target] = archive
+        elif staged:
+            workers = min(len(staged), os.cpu_count() or 1)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                pending = [
+                    (
+                        target,
+                        archive,
+                        pool.submit(_write_archive, lock, target, archive, staging, assets.commit_timestamp),
+                    )
+                    for target, staging, archive in staged
+                ]
+                for target, archive, future in pending:
+                    future.result()
+                    archives[target] = archive
     return archives
 
 

@@ -8,7 +8,6 @@ signature (Microsoft Corporation) plus a nuget.org repository countersignature.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
 import shutil
@@ -17,6 +16,8 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+import verified_download
 
 FLAT_CONTAINER = "https://api.nuget.org/v3-flatcontainer"
 AUTHOR_SUBJECT = "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"
@@ -59,24 +60,12 @@ def nuspec_commit(package_id: str, version: str) -> str:
 
 
 def sha256_file(path: Path) -> tuple[int, str]:
-    with path.open("rb") as stream:
-        return path.stat().st_size, hashlib.file_digest(stream, "sha256").hexdigest()
+    return verified_download.sha256_file(path)
 
 
 def download(url: str, dest: Path, size: int, sha256: str) -> Path:
     """Download ``url`` to ``dest`` unless a verified copy is already there."""
-    if dest.is_file() and sha256_file(dest) == (size, sha256):
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + ".part")
-    with urllib.request.urlopen(url, timeout=300) as response, partial.open("wb") as out:
-        shutil.copyfileobj(response, out)
-    actual = sha256_file(partial)
-    if actual != (size, sha256):
-        partial.unlink()
-        raise ValueError(f"{url}: expected {size} bytes sha256 {sha256}, got {actual[0]} bytes sha256 {actual[1]}")
-    partial.replace(dest)
-    return dest
+    return verified_download.download_verified(url, dest, expected_size=size, expected_sha256=sha256)
 
 
 def download_unpinned(url: str, dest: Path, *, reuse_existing: bool = False) -> Path:
@@ -85,19 +74,7 @@ def download_unpinned(url: str, dest: Path, *, reuse_existing: bool = False) -> 
     Only for candidate generation, which immediately runs ``verify_signatures``
     on the downloaded package. Runtime consumers must use ``download``.
     """
-    if reuse_existing and dest.is_file():
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    partial = dest.with_name(dest.name + ".part")
-    try:
-        with urllib.request.urlopen(url, timeout=300) as response, partial.open("wb") as out:
-            shutil.copyfileobj(response, out)
-        partial.replace(dest)
-    except Exception:
-        if partial.exists():
-            partial.unlink()
-        raise
-    return dest
+    return verified_download.download_verified(url, dest, reuse_existing=reuse_existing)
 
 
 def _signature_blocks(output: str) -> dict[str, str]:

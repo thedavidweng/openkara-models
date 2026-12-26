@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import nuget_package  # noqa: E402
 import repackage_nuget_runtime as repackage  # noqa: E402
+import verified_download  # noqa: E402
 
 VERIFY_OK = """Verifying Microsoft.ML.OnnxRuntime.1.32.0
 Signature type: Author
@@ -131,6 +132,60 @@ def test_download_rejects_wrong_bytes(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="expected"):
         nuget_package.download("https://api.nuget.org/x.nupkg", tmp_path / "x.nupkg", 3, "0" * 64)
     assert not (tmp_path / "x.nupkg").exists()
+    assert not (tmp_path / "x.nupkg.part").exists()
+
+
+def test_download_verified_cleans_partial_after_stream_error(tmp_path, monkeypatch):
+    class FailingResponse(io.BytesIO):
+        def read(self, size=-1):
+            if self.tell():
+                raise RuntimeError("stream interrupted")
+            return super().read(4)
+
+    monkeypatch.setattr("urllib.request.urlopen", lambda url, timeout: FailingResponse(b"payload"))
+    with pytest.raises(RuntimeError, match="stream interrupted"):
+        verified_download.download_verified("https://example.invalid/x", tmp_path / "x.bin")
+    assert not (tmp_path / "x.bin").exists()
+    assert not (tmp_path / "x.bin.part").exists()
+
+
+def test_download_verified_reuses_valid_existing_file(tmp_path, monkeypatch):
+    payload = b"already here"
+    dest = tmp_path / "x.bin"
+    dest.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    def fail_network(url, timeout):
+        raise AssertionError("network should not be used for a verified existing file")
+
+    monkeypatch.setattr("urllib.request.urlopen", fail_network)
+    assert verified_download.download_verified(
+        "https://example.invalid/x", dest, expected_size=len(payload), expected_sha256=digest
+    ) == dest
+
+
+def test_repackage_reads_and_hashes_shared_members_once(tmp_path, monkeypatch):
+    nupkg, lock = _fake_package(tmp_path)
+    reads: list[str] = []
+    hash_calls = 0
+    original_read = zipfile.ZipFile.read
+    original_sha256 = hashlib.sha256
+
+    def counting_read(self, name, pwd=None):
+        reads.append(name if isinstance(name, str) else name.filename)
+        return original_read(self, name, pwd=pwd)
+
+    def counting_sha256(data=b""):
+        nonlocal hash_calls
+        if data:
+            hash_calls += 1
+        return original_sha256(data)
+
+    monkeypatch.setattr(zipfile.ZipFile, "read", counting_read)
+    monkeypatch.setattr(hashlib, "sha256", counting_sha256)
+    repackage.repackage(nupkg, lock, sorted(lock["targets"]), tmp_path / "out")
+    assert len(reads) == len(set(reads))
+    assert hash_calls == len(set(reads))
 
 
 def test_parse_signers_and_validate_lock():
