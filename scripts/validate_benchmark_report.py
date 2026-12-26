@@ -19,6 +19,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import sys
@@ -32,13 +33,18 @@ SCHEMA_PATH = ROOT / "ort" / "benchmark-report-v1.json"
 FULL_WINDOW_FRAMES = 343980
 
 
+@functools.lru_cache(maxsize=1)
+def _compiled_validator() -> jsonschema.Draft202012Validator:
+    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+    return jsonschema.Draft202012Validator(schema)
+
+
 def validate_report(report: dict[str, Any], tier: str = "pr") -> list[str]:
     errors: list[str] = []
 
     # Schema validation.
-    schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     try:
-        jsonschema.validate(report, schema)
+        _compiled_validator().validate(report)
     except jsonschema.ValidationError as e:
         errors.append(f"schema: {e.message} at {list(e.absolute_path)}")
         return errors

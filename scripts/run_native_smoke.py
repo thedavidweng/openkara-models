@@ -38,11 +38,7 @@ binary is built into ``ort/smoke/build/`` via CMake.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
-import platform
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -52,71 +48,20 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import archive_utils  # noqa: E402
+from native_harness import (  # noqa: E402
+    build_smoke_harness,
+    find_ort_library,
+    find_plugin_library,
+    sha256_file,
+)
 
 SMOKE_DIR = ROOT / "ort" / "smoke"
 
-
-def _sha256_file(path: Path) -> tuple[int, str]:
-    h = hashlib.sha256()
-    size = 0
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-            size += len(chunk)
-    return size, h.hexdigest()
-
-
-def _find_lib(dest: Path) -> Path:
-    libraries = [p for p in dest.rglob("*") if p.is_file() and p.name.lower() in
-                 {"libonnxruntime.so", "libonnxruntime.dylib", "onnxruntime.dll"}]
-    if not libraries:
-        libraries = [*dest.rglob("libonnxruntime.*.*.*.dylib"),
-                     *dest.rglob("libonnxruntime.so.*.*.*")]
-    if len(libraries) != 1:
-        raise ValueError("runtime archive must contain exactly one ORT runtime library")
-    return libraries[0]
-
-
-
-def _find_plugin_lib(dest: Path) -> Path:
-    libraries = [
-        p for p in dest.rglob("*")
-        if p.is_file() and p.name.lower() in {
-            "libonnxruntime_providers_webgpu.so",
-            "libonnxruntime_providers_webgpu.dylib",
-            "onnxruntime_providers_webgpu.dll",
-        }
-    ]
-    if len(libraries) != 1:
-        raise ValueError("plugin archive must contain exactly one WebGPU provider library")
-    return libraries[0]
-
-def _build_harness(ort_source: Path, build_dir: Path) -> Path:
-    """Build the C++ smoke harness via CMake. Returns the binary path."""
-    build_dir.mkdir(parents=True, exist_ok=True)
-    # Pass an absolute ORT_SOURCE_DIR so cmake's get_filename_component(...
-    # ABSOLUTE) resolves the include directory correctly regardless of the
-    # cmake working directory / CMAKE_CURRENT_SOURCE_DIR.
-    ort_source_abs = ort_source.resolve()
-    configure = ["cmake", "-S", str(SMOKE_DIR), "-B", str(build_dir),
-                 f"-DORT_SOURCE_DIR={ort_source_abs}", "-DCMAKE_BUILD_TYPE=Release"]
-    r = subprocess.run(configure, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"cmake configure failed:\n{r.stderr}")
-    # Keep even the small harness within the shared-host two-job limit.
-    build = ["cmake", "--build", str(build_dir), "--config", "Release",
-             "--parallel", str(min(2, os.cpu_count() or 1))]
-    r = subprocess.run(build, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"cmake build failed:\n{r.stderr}")
-    binary = build_dir / ("ort_smoke.exe" if os.name == "nt" else "ort_smoke")
-    if not binary.is_file():
-        # Windows may place it under Release/.
-        alt = build_dir / "Release" / "ort_smoke.exe"
-        if alt.is_file():
-            return alt
-        raise FileNotFoundError(f"ort_smoke binary not found under {build_dir}")
-    return binary
+# Backward-compatible private re-exports used by existing callers and tests.
+_sha256_file = sha256_file
+_find_lib = find_ort_library
+_find_plugin_lib = find_plugin_library
+_build_harness = build_smoke_harness
 
 
 # Expected semicolon-joined per-output shape string for the spectral-core

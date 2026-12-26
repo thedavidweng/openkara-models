@@ -6,11 +6,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -18,7 +16,7 @@ import archive_utils
 import nuget_package
 import ort_api_version
 import repackage_nuget_runtime
-from compare_runtimes import verify_archive
+from native_harness import stream_download_verified
 
 ROOT = Path(__file__).resolve().parents[1]
 # The stable runtime has no headers; its C API headers come from Microsoft's
@@ -27,9 +25,7 @@ STABLE_HEADERS = ("Microsoft.ML.OnnxRuntime", "1.27.1", 135152698, "9359e46eba44
 
 
 def download(url: str, dest: Path, size: int, sha256: str) -> None:
-    with urllib.request.urlopen(url, timeout=120) as response, dest.open("wb") as out:
-        shutil.copyfileobj(response, out)
-    verify_archive(dest, size, sha256)
+    stream_download_verified(url, dest, size, sha256, timeout=120)
 
 
 def stable_headers(cache: Path, source: Path) -> None:

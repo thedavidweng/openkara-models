@@ -48,6 +48,7 @@
 #include <cstring>
 #include <cmath>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <cstdint>
 #include <chrono>
@@ -900,29 +901,6 @@ int main(int argc, char** argv) {
     print_json_field_bool("finite_output", finite, false);
     print_json_field("provider_assignment", provider_assigned, false);
 
-    // End profiling and count total, CPU, and exact requested-provider nodes.
-    int cpu_node_count = -1;
-    int total_node_count = -1;
-    std::string profile_json;
-    char* profile_path_c = nullptr;
-    OrtStatus* prof_st = api->SessionEndProfiling(session, allocator, &profile_path_c);
-    if (prof_st) {
-        // Profiling was not enabled or failed; record null.
-        api->ReleaseStatus(prof_st);
-    } else if (profile_path_c) {
-        std::string profile_path(profile_path_c);
-        api->AllocatorFree(allocator, profile_path_c);
-        std::string prof_err;
-        std::vector<uint8_t> prof_bytes = read_file(profile_path, prof_err);
-        if (!prof_bytes.empty()) {
-            profile_json.assign(prof_bytes.begin(), prof_bytes.end());
-            cpu_node_count = ort_smoke::count_cpu_nodes(profile_json);
-            total_node_count = ort_smoke::count_total_nodes(profile_json);
-        }
-        // Best-effort cleanup of the profile file (it is also gitignored).
-        remove(profile_path.c_str());
-    }
-
     const char* requested_profile_provider = nullptr;
     if (provider == "cpu") {
         requested_profile_provider = "CPUExecutionProvider";
@@ -934,11 +912,33 @@ int main(int argc, char** argv) {
         requested_profile_provider = "WebGpuExecutionProvider";
     }
 
-    int provider_node_count = -1;
-    if (!profile_json.empty() && requested_profile_provider != nullptr) {
-        provider_node_count = ort_smoke::count_nodes(
-            profile_json, requested_profile_provider);
+    // End profiling and count total, CPU, and requested-provider nodes in one
+    // zero-copy pass over the profile bytes.
+    ort_smoke::ProfileCounts profile_counts;
+    char* profile_path_c = nullptr;
+    OrtStatus* prof_st = api->SessionEndProfiling(session, allocator, &profile_path_c);
+    if (prof_st) {
+        // Profiling was not enabled or failed; record null.
+        api->ReleaseStatus(prof_st);
+    } else if (profile_path_c) {
+        std::string profile_path(profile_path_c);
+        api->AllocatorFree(allocator, profile_path_c);
+        std::string prof_err;
+        std::vector<uint8_t> prof_bytes = read_file(profile_path, prof_err);
+        if (!prof_bytes.empty()) {
+            const std::string_view profile_json(
+                reinterpret_cast<const char*>(prof_bytes.data()), prof_bytes.size());
+            profile_counts = ort_smoke::summarize_profile(
+                profile_json, requested_profile_provider);
+        }
+        // Best-effort cleanup of the profile file (it is also gitignored).
+        remove(profile_path.c_str());
     }
+
+    const int cpu_node_count = profile_counts.cpu_nodes;
+    const int total_node_count = profile_counts.total_nodes;
+    const int provider_node_count = requested_profile_provider == nullptr
+        ? -1 : profile_counts.provider_nodes;
     if (!input_dir.empty()) {
         long long peak_rss_kb = native_peak_rss_kb();
         fprintf(g_json_out, "  \"cold_load_s\": %.9f,\n", cold_load_s);

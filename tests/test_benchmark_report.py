@@ -7,8 +7,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 
@@ -187,3 +185,9 @@ def test_release_rejects_installed_wheel():
     report = _valid_report()
     report['measurement_backend'] = 'installed-wheel-diagnostic'
     assert any('native-c-api' in e for e in v.validate_report(report, tier='release'))
+
+
+def test_report_schema_validator_is_cached():
+    sys.path.insert(0, str(SCRIPTS))
+    import validate_benchmark_report as v
+    assert v._compiled_validator() is v._compiled_validator()

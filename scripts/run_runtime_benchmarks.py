@@ -53,33 +53,24 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
-import hashlib
 import json
-import os
 import statistics
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 REPORT_SCHEMA_PATH = ROOT / "ort" / "benchmark-report-v1.json"
 GENERATOR_VERSION = "openkara.runtime-benchmark/v1"
 
 sys.path.insert(0, str(ROOT / "scripts"))
-import archive_utils  # noqa: E402
 import runtime_inputs  # noqa: E402
+from native_harness import detect_target, sha256_file, stream_download_verified  # noqa: E402
 
-
-def _sha256_file(path: Path) -> tuple[int, str]:
-    h = hashlib.sha256()
-    size = 0
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-            size += len(chunk)
-    return size, h.hexdigest()
+# Backward-compatible private re-exports used by existing callers and tests.
+_sha256_file = sha256_file
+_detect_target = detect_target
 
 
 def _resolve_model_from_catalog(manifest_path: Path, download_dir: Path,
@@ -108,17 +99,20 @@ def _resolve_model_from_catalog(manifest_path: Path, download_dir: Path,
 
 
 def _download_model(art: dict[str, Any], download_dir: Path) -> Path:
-    download_dir.mkdir(parents=True, exist_ok=True)
-    dest = download_dir / art["filename"]
     expected_sha = art["archive_digest"]
-    if dest.is_file() and _sha256_file(dest)[1] == expected_sha:
+    # Catalog filenames are stable across releases while their bytes can
+    # change, so the shared cache is keyed by digest as well as filename.
+    dest = download_dir / expected_sha / art["filename"]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and sha256_file(dest)[1] == expected_sha:
         return dest
     print(f"  downloading {art['artifact_id']}...")
-    with urlopen(art["download_url"]) as resp, dest.open("wb") as out:  # noqa: S310
-        out.write(resp.read())
-    got = _sha256_file(dest)[1]
-    if got != expected_sha:
-        raise RuntimeError(f"model sha256 mismatch: {got} != {expected_sha}")
+    expected_size = art.get("byte_size")
+    if type(expected_size) is not int:
+        expected_size = None
+    stream_download_verified(
+        art["download_url"], dest, expected_size, expected_sha,
+    )
     return dest
 
 
@@ -248,15 +242,13 @@ def benchmark_model(
         prof = json.loads(Path(prof_path).read_text())
         # Count nodes assigned to CPUExecutionProvider (fallback).
         cpu_nodes = 0
-        total_nodes = 0
         for ev in prof.get("traceEvents", []):
             if ev.get("cat") == "Node" and "args" in ev:
-                total_nodes += 1
                 if ev["args"].get("provider") == "CPUExecutionProvider":
                     cpu_nodes += 1
         fallback_nodes = cpu_nodes
         Path(prof_path).unlink(missing_ok=True)
-    except Exception as e:
+    except Exception:
         fallback_nodes = None  # profiler format may differ across ORT versions
 
     del sess
@@ -419,23 +411,6 @@ def main() -> int:
             return 2
     print("OK")
     return 0
-
-
-def _detect_target() -> str:
-    import platform
-    s = platform.system()
-    m = platform.machine()
-    if s == "Darwin" and m == "arm64":
-        return "aarch64-apple-darwin"
-    if s == "Darwin" and m == "x86_64":
-        return "x86_64-apple-darwin"
-    if s == "Linux" and m == "x86_64":
-        return "x86_64-unknown-linux-gnu"
-    if s == "Linux" and m == "aarch64":
-        return "aarch64-unknown-linux-gnu"
-    if s == "Windows" and m == "AMD64":
-        return "x86_64-pc-windows-msvc"
-    return f"unknown-{s}-{m}"
 
 
 if __name__ == "__main__":
