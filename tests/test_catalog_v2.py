@@ -110,14 +110,16 @@ def test_catalog_io_reads_concatenated_gzip_members(tmp_path):
 
     import catalog_io
 
+    first_payload = b"\0" * (256 * 1024)
+    second_payload = b"second"
     tar_buffer = io.BytesIO()
     with tarfile.open(fileobj=tar_buffer, mode="w") as archive:
-        for name, data in (("first.txt", b"first"), ("second.txt", b"second")):
+        for name, data in (("first.txt", first_payload), ("second.txt", second_payload)):
             entry = tarfile.TarInfo(name)
             entry.size = len(data)
             archive.addfile(entry, io.BytesIO(data))
     tar_bytes = tar_buffer.getvalue()
-    first_entry_bytes = 1024
+    first_entry_bytes = 512 + len(first_payload)
 
     def gzip_member(data):
         out = io.BytesIO()
@@ -132,7 +134,11 @@ def test_catalog_io_reads_concatenated_gzip_members(tmp_path):
     )
 
     inspection = catalog_io.inspect_archive(archive_path)
-    assert set(inspection.file_digests) == {"first.txt", "second.txt"}
+    assert inspection.file_digests["first.txt"] == {
+        "size": len(first_payload),
+        "sha256": hashlib.sha256(first_payload).hexdigest(),
+    }
+    assert inspection.file_digests["second.txt"]["size"] == len(second_payload)
 
 
 def test_catalog_io_reads_zip_members_once_without_extracting_unrequested_files(tmp_path, monkeypatch):

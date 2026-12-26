@@ -3,11 +3,11 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import tarfile
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Iterable
@@ -19,6 +19,7 @@ import ort_api_version
 # gzip/tarfile stack may hold several buffers at once. 128 KiB is large enough
 # that hashing remains compression-bound on multi-megabyte runtime archives.
 INSPECTION_BUFFER_SIZE = 128 * 1024
+_GZIP_BUFFER_SIZE = 32 * 1024
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,127 @@ def _read_member(
     return size, digest.hexdigest(), payload
 
 
+class _MultiMemberGzipReader:
+    """Forward-only gzip reader that continues across concatenated members."""
+
+    def __init__(self, path: Path, buffer_size: int = _GZIP_BUFFER_SIZE) -> None:
+        self._raw = path.open("rb")
+        self._buffer_size = buffer_size
+        self._pending = b""
+        self._out = b""
+        self._out_pos = 0
+        self._decompressor: Any = None
+        self._eof = False
+
+    def close(self) -> None:
+        self._raw.close()
+
+    def __enter__(self) -> "_MultiMemberGzipReader":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def _read_exact(self, size: int) -> bytes:
+        chunks = []
+        remaining = size
+        if self._pending:
+            take = min(remaining, len(self._pending))
+            chunks.append(self._pending[:take])
+            self._pending = self._pending[take:]
+            remaining -= take
+        if remaining:
+            data = self._raw.read(remaining)
+            if len(data) != remaining:
+                raise tarfile.ReadError("truncated gzip member")
+            chunks.append(data)
+        return b"".join(chunks)
+
+    def _read_header(self) -> None:
+        if self._read_exact(2) != b"\037\213":
+            raise tarfile.ReadError("not a gzip file")
+        if self._read_exact(1) != b"\010":
+            raise tarfile.CompressionError("unsupported compression method")
+        flag = self._read_exact(1)[0]
+        self._read_exact(6)
+        if flag & 4:
+            xlen = int.from_bytes(self._read_exact(2), "little")
+            self._read_exact(xlen)
+        if flag & 8:
+            while self._read_exact(1) != b"\0":
+                pass
+        if flag & 16:
+            while self._read_exact(1) != b"\0":
+                pass
+        if flag & 2:
+            self._read_exact(2)
+
+    def _begin_member(self) -> bool:
+        if not self._pending:
+            first = self._raw.read(1)
+            if not first:
+                return False
+            self._pending = first
+        self._read_header()
+        self._decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+        return True
+
+    def _input_chunk(self) -> bytes:
+        if self._pending:
+            chunk = self._pending
+            self._pending = b""
+        else:
+            chunk = self._raw.read(self._buffer_size)
+        return chunk
+
+    def _decompress_chunk(self) -> bytes:
+        while True:
+            if self._decompressor is None:
+                if not self._begin_member():
+                    self._eof = True
+                    return b""
+            chunk = self._decompressor.unconsumed_tail or self._input_chunk()
+            if not chunk:
+                raise tarfile.ReadError("truncated gzip member")
+            try:
+                data = self._decompressor.decompress(chunk, self._buffer_size)
+            except zlib.error as exc:
+                raise tarfile.ReadError("invalid compressed data") from exc
+            if self._decompressor.eof:
+                self._pending = self._decompressor.unused_data
+                self._read_exact(8)
+                self._decompressor = None
+            if data:
+                return data
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            parts = []
+            while part := self.read(self._buffer_size):
+                parts.append(part)
+            return b"".join(parts)
+        if size == 0:
+            return b""
+        parts = []
+        remaining = size
+        while remaining:
+            available = len(self._out) - self._out_pos
+            if available:
+                take = min(remaining, available)
+                parts.append(self._out[self._out_pos : self._out_pos + take])
+                self._out_pos += take
+                remaining -= take
+                if self._out_pos == len(self._out):
+                    self._out = b""
+                    self._out_pos = 0
+                continue
+            if self._eof:
+                break
+            self._out = self._decompress_chunk()
+            self._out_pos = 0
+        return b"".join(parts)
+
+
 class _InspectionPass:
     def __init__(self, extract_names: set[str], parse_ort_api: bool) -> None:
         self.extract_names = extract_names
@@ -170,8 +292,9 @@ def inspect_archive(
 
     if path.name.endswith(".tar.gz") or path.suffix == ".tgz":
         # tarfile's built-in "r|gz" reader stops at the first concatenated
-        # gzip member; gzip.open handles the full continuous decompressed stream.
-        with gzip.open(path, "rb") as compressed:
+        # gzip member; this reader keeps the same forward-only decompression
+        # model while continuing across member boundaries.
+        with _MultiMemberGzipReader(path) as compressed:
             with tarfile.open(fileobj=compressed, mode="r|") as archive:
                 for member in archive:
                     member_count += 1
