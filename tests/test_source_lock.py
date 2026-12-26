@@ -175,6 +175,9 @@ class SharedLockValidationTests(unittest.TestCase):
         self.assertTrue(is_hex_sha("0123456789abcdef" * 2 + "01234567"))
         self.assertFalse(is_hex_sha("z" * 40))
         self.assertFalse(is_hex_sha("a" * 39))
+        self.assertFalse(is_hex_sha("+" + "a" * 39))
+        self.assertFalse(is_hex_sha("a" * 39 + " "))
+        self.assertFalse(is_hex_sha("a" * 19 + "_" + "a" * 20))
         self.assertFalse(is_hex_sha(None))
 
     def test_missing_required_keys_returns_only_absent_keys(self):

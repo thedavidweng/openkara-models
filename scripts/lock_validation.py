@@ -19,11 +19,7 @@ def is_hex_sha(value: Any, length: int = 40) -> bool:
     """Return True when ``value`` is a hex commit SHA of ``length`` chars."""
     if not isinstance(value, str) or len(value) != length:
         return False
-    try:
-        int(value, 16)
-    except ValueError:
-        return False
-    return True
+    return all(char in "0123456789abcdefABCDEF" for char in value)
 
 
 def missing_required_keys(mapping: Any, required: set[str]) -> set[str]:
