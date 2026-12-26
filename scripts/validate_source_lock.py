@@ -15,10 +15,10 @@ Usage::
 
 from __future__ import annotations
 
-import json
-import sys
 from pathlib import Path
 from typing import Any
+
+from lock_validation import is_hex_sha, missing_required_keys, run_lock_validator
 
 ROOT = Path(__file__).resolve().parents[1]
 LOCK_PATH = ROOT / "ort" / "source-lock.json"
@@ -47,10 +47,14 @@ def validate_lock(lock: dict[str, Any]) -> list[str]:
     upstream = lock.get("upstream", {})
     if not upstream.get("tag"):
         errors.append("upstream.tag missing")
-    if not upstream.get("commit_sha"):
+    commit_sha = upstream.get("commit_sha")
+    if not commit_sha:
         errors.append("upstream.commit_sha missing")
-    elif len(upstream["commit_sha"]) != 40:
-        errors.append(f"upstream.commit_sha must be 40 hex chars, got {len(upstream['commit_sha'])}")
+    elif not isinstance(commit_sha, str) or len(commit_sha) != 40:
+        length = len(commit_sha) if isinstance(commit_sha, str) else "non-string"
+        errors.append(f"upstream.commit_sha must be 40 hex chars, got {length}")
+    elif not is_hex_sha(commit_sha):
+        errors.append("upstream.commit_sha must be valid hex")
     if not upstream.get("repo"):
         errors.append("upstream.repo missing")
 
@@ -64,7 +68,7 @@ def validate_lock(lock: dict[str, Any]) -> list[str]:
         errors.append(f"unknown targets: {extra}")
 
     for target_name, target_config in targets.items():
-        missing_fields = TARGET_REQUIRED_FIELDS - set(target_config.keys())
+        missing_fields = missing_required_keys(target_config, TARGET_REQUIRED_FIELDS)
         if missing_fields:
             errors.append(f"{target_name}: missing fields: {missing_fields}")
 
@@ -105,9 +109,11 @@ def validate_lock(lock: dict[str, Any]) -> list[str]:
 
     # Check toolchain.
     toolchain = lock.get("toolchain", {})
-    for field in ("cmake_minimum_version", "python_version"):
-        if field not in toolchain:
-            errors.append(f"toolchain.{field} missing")
+    missing_toolchain = missing_required_keys(
+        toolchain, {"cmake_minimum_version", "python_version"}
+    )
+    for field in sorted(missing_toolchain):
+        errors.append(f"toolchain.{field} missing")
 
     # Check submodules: every submodule must have expected_sha (40 hex chars).
     submodules = lock.get("submodules", {})
@@ -116,12 +122,11 @@ def validate_lock(lock: dict[str, Any]) -> list[str]:
             errors.append(f"submodules.{path}: expected_sha missing")
             continue
         sha = info["expected_sha"]
-        if len(sha) != 40:
-            errors.append(f"submodules.{path}: expected_sha must be 40 hex chars, got {len(sha)}")
+        if not isinstance(sha, str) or len(sha) != 40:
+            length = len(sha) if isinstance(sha, str) else "non-string"
+            errors.append(f"submodules.{path}: expected_sha must be 40 hex chars, got {length}")
             continue
-        try:
-            int(sha, 16)
-        except ValueError:
+        if not is_hex_sha(sha):
             errors.append(f"submodules.{path}: expected_sha must be valid hex")
         if "repo" not in info:
             errors.append(f"submodules.{path}: repo missing")
@@ -129,31 +134,22 @@ def validate_lock(lock: dict[str, Any]) -> list[str]:
     # Check deps entries: every entry must have sha1 and url.
     deps = lock.get("deps", {}).get("entries", {})
     for name, info in deps.items():
-        if "sha1" not in info:
-            errors.append(f"deps.entries.{name}: sha1 missing")
-        if "url" not in info:
-            errors.append(f"deps.entries.{name}: url missing")
+        for field in sorted(missing_required_keys(info, {"sha1", "url"})):
+            errors.append(f"deps.entries.{name}: {field} missing")
 
     return errors
 
 
 def main() -> int:
-    if not LOCK_PATH.is_file():
-        print(f"ERROR: source lock not found: {LOCK_PATH}", file=sys.stderr)
-        return 1
-
-    with LOCK_PATH.open("r", encoding="utf-8") as fh:
-        lock = json.load(fh)
-
-    errors = validate_lock(lock)
-    if errors:
-        print("ERROR: source lock validation failed:", file=sys.stderr)
-        for e in errors:
-            print(f"  {e}", file=sys.stderr)
-        return 1
-
-    print(f"OK: source lock valid ({len(lock['targets'])} targets, ORT {lock['upstream']['tag']})")
-    return 0
+    return run_lock_validator(
+        LOCK_PATH,
+        "source lock",
+        validate_lock,
+        lambda lock: (
+            f"OK: source lock valid ({len(lock['targets'])} targets, "
+            f"ORT {lock['upstream']['tag']})"
+        ),
+    )
 
 
 if __name__ == "__main__":

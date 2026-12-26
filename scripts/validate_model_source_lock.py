@@ -23,10 +23,10 @@ Usage::
 
 from __future__ import annotations
 
-import json
-import sys
 from pathlib import Path
 from typing import Any
+
+from lock_validation import is_hex_sha, missing_required_keys, run_lock_validator
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_LOCK_PATH = ROOT / "models" / "source-lock.json"
@@ -65,14 +65,7 @@ FORBIDDEN_CATALOG_FIELDS = {"download_url", "url", "sha256", "byte_size", "size"
 FORBIDDEN_TIMESTAMP_FIELDS = {"last_modified", "lastModified", "timestamp"}
 
 
-def _is_hex_sha(value: Any, length: int = 40) -> bool:
-    if not isinstance(value, str) or len(value) != length:
-        return False
-    try:
-        int(value, 16)
-    except ValueError:
-        return False
-    return True
+_is_hex_sha = is_hex_sha
 
 
 def validate_model_lock(lock: dict[str, Any]) -> list[str]:
@@ -98,7 +91,7 @@ def validate_model_lock(lock: dict[str, Any]) -> list[str]:
         weights = entry.get("weights", {})
         if not weights.get("repo") or "/" not in weights.get("repo", ""):
             errors.append(f"{prefix}.weights.repo missing or not owner/name")
-        if not _is_hex_sha(weights.get("commit_sha")):
+        if not is_hex_sha(weights.get("commit_sha")):
             errors.append(f"{prefix}.weights.commit_sha must be a 40-char hex commit SHA")
         for forbidden in FORBIDDEN_TIMESTAMP_FIELDS & set(weights.keys()):
             errors.append(
@@ -117,7 +110,9 @@ def validate_model_lock(lock: dict[str, Any]) -> list[str]:
         if not spectral:
             errors.append(f"{prefix}.spectral_core missing (issue #23 export authority)")
         else:
-            missing_spectral = SPECTRAL_CORE_REQUIRED_FIELDS - set(spectral.keys())
+            missing_spectral = missing_required_keys(
+                spectral, SPECTRAL_CORE_REQUIRED_FIELDS
+            )
             if missing_spectral:
                 errors.append(
                     f"{prefix}.spectral_core: missing fields: {sorted(missing_spectral)}"
@@ -128,7 +123,9 @@ def validate_model_lock(lock: dict[str, Any]) -> list[str]:
                     f"{SPECTRAL_CONTRACT_VERSION}, got {spectral.get('contract')!r}"
                 )
             sc_contract = spectral.get("output_contract", {})
-            missing_sc = OUTPUT_CONTRACT_REQUIRED_FIELDS - set(sc_contract.keys())
+            missing_sc = missing_required_keys(
+                sc_contract, OUTPUT_CONTRACT_REQUIRED_FIELDS
+            )
             if missing_sc:
                 errors.append(
                     f"{prefix}.spectral_core.output_contract: missing fields: "
@@ -164,24 +161,15 @@ def validate_model_lock(lock: dict[str, Any]) -> list[str]:
 
 
 def main() -> int:
-    if not MODEL_LOCK_PATH.is_file():
-        print(f"ERROR: model source lock not found: {MODEL_LOCK_PATH}", file=sys.stderr)
-        return 1
-
-    with MODEL_LOCK_PATH.open("r", encoding="utf-8") as fh:
-        lock = json.load(fh)
-
-    errors = validate_model_lock(lock)
-    if errors:
-        print("ERROR: model source lock validation failed:", file=sys.stderr)
-        for e in errors:
-            print(f"  {e}", file=sys.stderr)
-        return 1
-
-    n = len(lock.get("models", {}))
-    demucs_version = lock["models"]["htdemucs"]["demucs_package"]["version"]
-    print(f"OK: model source lock valid ({n} models, demucs {demucs_version})")
-    return 0
+    return run_lock_validator(
+        MODEL_LOCK_PATH,
+        "model source lock",
+        validate_model_lock,
+        lambda lock: (
+            f"OK: model source lock valid ({len(lock.get('models', {}))} models, "
+            f"demucs {lock['models']['htdemucs']['demucs_package']['version']})"
+        ),
+    )
 
 
 if __name__ == "__main__":

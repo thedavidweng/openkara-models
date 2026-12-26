@@ -46,7 +46,7 @@ import spectral_reference as sr
 from onnx_runtime_contract import (
     MODEL_CACHE_KEY_METADATA,
     MODEL_OPTIMIZED_BY_METADATA,
-    assert_release_onnx_compatible_with_official_ort,
+    assert_model_compatible_with_official_ort,
     make_contract_compliant_session,
 )
 from spectral_core_graph import (
@@ -72,10 +72,10 @@ def run_core(session, spectral, mix):
 
 def validate_structure(onnx_path):
     print("--- Structural validation ---")
-    assert_release_onnx_compatible_with_official_ort(onnx_path)
+    model = onnx.load(str(onnx_path), load_external_data=True)
+    assert_model_compatible_with_official_ort(model, source=onnx_path)
     print("Runtime contract (operator domains): OK")
 
-    model = onnx.load(str(onnx_path), load_external_data=True)
     assert_spectral_core_graph(model)
     assert_spectral_core_metadata(model)
     print("Spectral-core contract gate: OK")
@@ -112,7 +112,7 @@ def validate_structure(onnx_path):
         print(f"  {name}: shape OK, finite, rms={np.sqrt(np.mean(arr ** 2)):.4e}")
 
     print("Structural validation: PASS")
-    return session
+    return session, (mix, spectral, spectral_out, time_out)
 
 
 def _compare(label, reference, actual):
@@ -171,18 +171,14 @@ def torch_references(model_name, mix_np, spectral_np):
     return outs
 
 
-def validate_torch_reference(session, model_name):
+def validate_torch_reference(model_name, fixture):
     print("\n--- Numeric validation against PyTorch reference ---")
     import torch
 
     torch.manual_seed(42)
-    mix = deterministic_mix()
-    spectral = sr.spec(mix).astype(np.float32)
+    mix, spectral, spectral_out, time_out = fixture
 
     y_ref, zout_ref, time_ref = torch_references(model_name, mix, spectral)
-
-    print("Running ONNX core...")
-    spectral_out, time_out = run_core(session, spectral, mix)
 
     print("Stage-level core equivalence (ONNX vs traced-boundary torch):")
     ok = _compare("spectral_out", zout_ref, spectral_out)
@@ -227,10 +223,10 @@ def main():
     print(f"Spectral-core contract validation: {args.artifact}")
     print("=" * 60)
 
-    session = validate_structure(args.artifact)
+    _, fixture = validate_structure(args.artifact)
 
     if args.torch_reference:
-        validate_torch_reference(session, args.model)
+        validate_torch_reference(args.model, fixture)
 
     print("\nVALIDATION PASSED")
     return 0

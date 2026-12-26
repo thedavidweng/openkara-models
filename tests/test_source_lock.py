@@ -13,6 +13,7 @@ SCRIPTS_DIR = ROOT_DIR / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 LOCK_PATH = ROOT_DIR / "ort" / "source-lock.json"
+MODEL_LOCK_PATH = ROOT_DIR / "models" / "source-lock.json"
 
 REQUIRED_TARGETS = {
     "x86_64-apple-darwin",
@@ -166,7 +167,53 @@ class SubmodulePinningTests(unittest.TestCase):
             self.assertIn("url", info, f"deps.{name} must have url")
 
 
+class SharedLockValidationTests(unittest.TestCase):
+    def test_is_hex_sha_requires_length_and_hex_digits(self):
+        from lock_validation import is_hex_sha
+
+        self.assertTrue(is_hex_sha("a" * 40))
+        self.assertTrue(is_hex_sha("0123456789abcdef" * 2 + "01234567"))
+        self.assertFalse(is_hex_sha("z" * 40))
+        self.assertFalse(is_hex_sha("a" * 39))
+        self.assertFalse(is_hex_sha("+" + "a" * 39))
+        self.assertFalse(is_hex_sha("a" * 39 + " "))
+        self.assertFalse(is_hex_sha("a" * 19 + "_" + "a" * 20))
+        self.assertFalse(is_hex_sha(None))
+
+    def test_missing_required_keys_returns_only_absent_keys(self):
+        from lock_validation import missing_required_keys
+
+        self.assertEqual(
+            missing_required_keys({"a": 1, "extra": True}, {"a", "b"}),
+            {"b"},
+        )
+        self.assertEqual(missing_required_keys(None, {"a"}), {"a"})
+
+
 class ValidateSourceLockTests(unittest.TestCase):
+    def test_validate_lock_rejects_nonhex_upstream_commit_sha(self):
+        import validate_source_lock as v
+
+        lock = _load_lock()
+        lock["upstream"]["commit_sha"] = "z" * 40
+        errors = v.validate_lock(lock)
+        self.assertTrue(
+            any("upstream.commit_sha must be valid hex" in e for e in errors),
+            errors,
+        )
+
+    def test_validate_model_lock_rejects_nonhex_weights_commit_sha(self):
+        import validate_model_source_lock as v
+
+        with MODEL_LOCK_PATH.open("r", encoding="utf-8") as fh:
+            lock = json.load(fh)
+        lock["models"]["htdemucs"]["weights"]["commit_sha"] = "z" * 40
+        errors = v.validate_model_lock(lock)
+        self.assertTrue(
+            any("weights.commit_sha" in e for e in errors),
+            errors,
+        )
+
     def test_validate_source_lock_passes(self):
         r = subprocess.run(
             [sys.executable, str(SCRIPTS_DIR / "validate_source_lock.py")],

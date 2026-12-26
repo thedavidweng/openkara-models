@@ -36,11 +36,10 @@ ROOT_DIR = SCRIPTS_DIR.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 from onnx_runtime_contract import (
-    annotate_optimized_model,
-    assert_release_onnx_compatible_with_official_ort,
+    assert_model_compatible_with_official_ort,
     compute_sha256,
+    finalize_optimized_model,
     make_contract_compliant_session,
-    upsert_metadata_prop,
 )
 from demucs_loader import SUPPORTED_MODELS, load, load_sub_model
 from spectral_core_patch import (
@@ -110,14 +109,15 @@ def export_spectral_core_onnx(model, output_path):
     strip_time_zero_add(onnx_model)
     onnx.save(onnx_model, str(output_path))
     print("Spectral-core ONNX export succeeded (time-branch zero Add stripped).")
+    return onnx_model
 
 
-def verify_onnx(output_path):
+def verify_onnx(output_path, model=None):
     """Structural verification: checker, interface echo, op histogram."""
     import onnx
 
     print(f"Verifying {output_path}...")
-    onnx_model = onnx.load(str(output_path))
+    onnx_model = model if model is not None else onnx.load(str(output_path))
     onnx.checker.check_model(onnx_model, full_check=True)
     print("ONNX checker passed.")
 
@@ -131,33 +131,47 @@ def verify_onnx(output_path):
         print(f"    - {op_type}: {count}")
 
 
-def optimize_and_annotate(raw_path, output_path):
-    """ORT offline optimization + metadata + contract gate on the artifact."""
+def optimize_and_annotate_model(raw_path, output_path):
+    """Optimize, annotate, and gate an artifact, returning its loaded protobuf.
+
+    The post-optimization protobuf lifecycle is single-load/single-save: the
+    optimized artifact is loaded once, runtime and spectral contract checks run
+    on that instance, all seven release metadata properties are upserted, and
+    the annotated artifact is written once.
+    """
     import onnx
 
     make_contract_compliant_session(raw_path, optimized_model_filepath=output_path)
     if not output_path.exists():
         raise RuntimeError(f"ORT optimization did not write {output_path}")
-    assert_release_onnx_compatible_with_official_ort(output_path)
+
+    onnx_model = onnx.load(str(output_path), load_external_data=True)
+    assert_model_compatible_with_official_ort(onnx_model, source=output_path)
     print(f"Optimized ONNX written to {output_path}")
 
-    cache_key = annotate_optimized_model(output_path)
-
-    onnx_model = onnx.load(str(output_path))
-    upsert_metadata_prop(onnx_model, SPECTRAL_CONTRACT_METADATA,
-                         SPECTRAL_CONTRACT_VERSION)
-    upsert_metadata_prop(onnx_model, "openkara.tensor_interface", "spectral-core")
-    upsert_metadata_prop(onnx_model, "openkara.stem_profile", "four-stem")
-    upsert_metadata_prop(onnx_model, "openkara.input_semantics", INPUT_SEMANTICS)
-    upsert_metadata_prop(onnx_model, "openkara.output_semantics", OUTPUT_SEMANTICS)
-    onnx.save(onnx_model, str(output_path))
+    cache_key, onnx_model = finalize_optimized_model(
+        output_path,
+        model=onnx_model,
+        extra_metadata=(
+            (SPECTRAL_CONTRACT_METADATA, SPECTRAL_CONTRACT_VERSION),
+            ("openkara.tensor_interface", "spectral-core"),
+            ("openkara.stem_profile", "four-stem"),
+            ("openkara.input_semantics", INPUT_SEMANTICS),
+            ("openkara.output_semantics", OUTPUT_SEMANTICS),
+        ),
+    )
     print(f"Metadata: {SPECTRAL_CONTRACT_METADATA}={SPECTRAL_CONTRACT_VERSION}")
 
-    onnx_model = onnx.load(str(output_path))
     assert_spectral_core_graph(onnx_model)
     assert_spectral_core_metadata(onnx_model)
     print("Spectral-core contract gate passed (interface, transform ops, "
           "DFT signatures, metadata).")
+    return cache_key, onnx_model
+
+
+def optimize_and_annotate(raw_path, output_path):
+    """ORT offline optimization + metadata + contract gate on the artifact."""
+    cache_key, _ = optimize_and_annotate_model(raw_path, output_path)
     return cache_key
 
 
@@ -167,8 +181,8 @@ def export_single_sub_model(model_name, index, output_path):
     print(f"\nSub-model {index}/{n_models - 1}, segment_frames={segment_frames}")
 
     os.makedirs(output_path.parent or Path("."), exist_ok=True)
-    export_spectral_core_onnx(sub_model, output_path)
-    verify_onnx(output_path)
+    onnx_model = export_spectral_core_onnx(sub_model, output_path)
+    verify_onnx(output_path, onnx_model)
     print(f"\nSpectral-core sub-model {index} export complete: {output_path}")
 
 
@@ -199,18 +213,29 @@ def merge_and_finalize(sub_model_dir, output_path):
         del sub_models
         gc.collect()
         onnx.save(ensemble, str(raw_output_path))
-        del ensemble
-        gc.collect()
 
         print("\nVerifying raw merged ONNX...")
-        verify_onnx(raw_output_path)
-        optimize_and_annotate(raw_output_path, output_path)
+        verify_onnx(raw_output_path, ensemble)
+        del ensemble
+        gc.collect()
+        _, optimized_model = optimize_and_annotate_model(
+            raw_output_path, output_path
+        )
 
-    verify_onnx(output_path)
+    finalize_artifact(
+        output_path,
+        "Spectral-core merge + finalize complete",
+        model=optimized_model,
+    )
+
+
+def finalize_artifact(output_path, completion_label, *, model=None):
+    """Verify and fingerprint a finalized artifact, then print its completion."""
+    verify_onnx(output_path, model)
     size_mb = output_path.stat().st_size / (1024 * 1024)
     print(f"Model size: {size_mb:.1f} MB")
     compute_sha256(output_path)
-    print(f"\nSpectral-core merge + finalize complete: {output_path}")
+    print(f"\n{completion_label}: {output_path}")
 
 
 def convert_ensemble(model_name, output_path):
@@ -307,19 +332,23 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmpdir:
         raw_output_path = Path(tmpdir) / f"{model_name}.spectral.raw.onnx"
-        export_spectral_core_onnx(model, raw_output_path)
+        raw_model = export_spectral_core_onnx(model, raw_output_path)
         del model
         gc.collect()
 
         print("\nVerifying raw ONNX export...")
-        verify_onnx(raw_output_path)
-        optimize_and_annotate(raw_output_path, output_path)
+        verify_onnx(raw_output_path, raw_model)
+        del raw_model
+        gc.collect()
+        _, optimized_model = optimize_and_annotate_model(
+            raw_output_path, output_path
+        )
 
-    verify_onnx(output_path)
-    size_mb = output_path.stat().st_size / (1024 * 1024)
-    print(f"Model size: {size_mb:.1f} MB")
-    compute_sha256(output_path)
-    print(f"\nSpectral-core export complete: {output_path}")
+    finalize_artifact(
+        output_path,
+        "Spectral-core export complete",
+        model=optimized_model,
+    )
 
 
 if __name__ == "__main__":
