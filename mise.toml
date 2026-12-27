@@ -44,6 +44,7 @@ zizmor --no-online-audits .github/workflows
 
 [tasks.conventions]
 run = '''
+[ "$(wc -c < AGENTS.md)" -le 600 ] || { echo "AGENTS.md exceeds 600 bytes: move or trim content, do not raise the limit"; exit 1; }
 for f in CLAUDE.md GEMINI.md .cursorrules .windsurfrules .clinerules; do
   if [ -e "$f" ]; then echo "forbidden per-tool agent file: $f (use AGENTS.md)"; exit 1; fi
 done
