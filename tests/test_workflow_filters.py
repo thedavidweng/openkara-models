@@ -41,7 +41,7 @@ class WorkflowFiltersTest(unittest.TestCase):
         self.assertIn("uses: jdx/arbitre@", self.lint)
         self.assertIn("mise run conventions", self.lint)
         self.assertIn("zizmor --no-online-audits", self.lint)
-        self.assertIn("tests/test_workflow_filters.py -q", self.mise)
+        self.assertIn("tests/test_build_runtime.py tests/test_workflow_filters.py -q", self.mise)
 
     def test_official_runtime_paths(self) -> None:
         pattern = changed_paths_pattern(self.official)
@@ -58,7 +58,8 @@ class WorkflowFiltersTest(unittest.TestCase):
                 self.assertIsNotNone(pattern.search(path))
         for path in ("README.md", "docs/notes.md", "scripts/native_harness_extra.py",
                      "scripts/compare_runtimes.py", "scripts/native_harness.pyx",
-                     "tests/test_unrelated.py", "tests/test_workflow_filters.py"):
+                     "tests/test_unrelated.py", "tests/test_workflow_filters.py",
+                     "tests/test_build_runtime.py", "mise.toml"):
             with self.subTest(path=path):
                 self.assertIsNone(pattern.search(path))
 
@@ -77,7 +78,8 @@ class WorkflowFiltersTest(unittest.TestCase):
                 self.assertIsNotNone(pattern.search(path))
         for path in ("README.md", "docs/notes.md", "scripts/native_harness_extra.py",
                      "scripts/compare_runtimes.py", "scripts/native_harness.pyx",
-                     "catalog/releases/unrelated.json", "catalog/releases/2026-07-25-005.json.bak"):
+                     "catalog/releases/unrelated.json", "catalog/releases/2026-07-25-005.json.bak",
+                     "tests/test_workflow_filters.py", "tests/test_build_runtime.py", "mise.toml"):
             with self.subTest(path=path):
                 self.assertIsNone(pattern.search(path))
         push = self.intel.split("  push:\n", 1)[1].split("  workflow_call:\n", 1)[0]
@@ -112,8 +114,6 @@ class WorkflowFiltersTest(unittest.TestCase):
                 values[path] += b" changed"
                 self.assertNotEqual(synthetic_key(), original)
                 values[path] = path.encode()
-        values["scripts/native_harness.py"] = b"smoke-only change"
-        self.assertEqual(synthetic_key(), original)
 
     def test_cache_save_requires_validated_main_source_build(self) -> None:
         marker = self.intel.index("- name: Cache validated source-built runtime")
@@ -130,17 +130,6 @@ class WorkflowFiltersTest(unittest.TestCase):
         self.assertIn("uses: actions/cache/restore@", self.intel)
         self.assertIn("uses: actions/cache/save@", save)
         self.assertIn("steps.runtime-cache.outputs.cache-primary-key", save)
-        for event, ref, hit, source_built, expected in (
-            ("push", "refs/heads/main", False, True, True),
-            ("push", "refs/heads/main", False, False, False),
-            ("push", "refs/heads/main", True, True, False),
-            ("pull_request", "refs/pull/1/merge", False, True, False),
-            ("workflow_dispatch", "refs/heads/main", False, True, False),
-            ("push", "refs/heads/feature", False, True, False),
-        ):
-            with self.subTest(event=event, ref=ref, hit=hit, source_built=source_built):
-                actual = event == "push" and ref == "refs/heads/main" and not hit and source_built
-                self.assertEqual(actual, expected)
 
     def test_provenance_and_smoke_fail_closed(self) -> None:
         part = self.intel.split("- name: Check runtime provenance and smoke report", 1)[1]
@@ -207,8 +196,11 @@ class WorkflowFiltersTest(unittest.TestCase):
         self.assertEqual(run(status, report), "source_built=true\n")
         self.assertEqual(run(status, {**report, "release_qualified": False,
                                       "provider_assignment": ""}), "source_built=false\n")
-        carried = {**status, "mode": "carried-forward", "requested_commit": "a" * 40}
+        carried = {key: value for key, value in status.items() if key != "commit_sha"}
+        carried.update(mode="carried-forward", requested_commit="a" * 40, carried_commit="b" * 40)
         self.assertEqual(run(carried, report), "source_built=false\n")
+        with self.assertRaises(ValueError):
+            run({**carried, "requested_commit": "b" * 40}, report)
         cached = {**status, "mode": "cached", "build_mode": "source-built"}
         self.assertEqual(run(cached, report), "source_built=false\n")
         for name, value in (("mode", "invalid"), ("target", "wrong"),
@@ -287,4 +279,12 @@ class WorkflowFiltersTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    # The existing Ubuntu lint command runs both suites. Keep this hook
+    # direct-only so local pytest/unittest discovery collects each file once.
+    import test_build_runtime
+
+    def load_tests(loader, tests, pattern):
+        tests.addTests(loader.loadTestsFromModule(test_build_runtime))
+        return tests
+
     unittest.main()

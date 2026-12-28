@@ -33,7 +33,8 @@ for s in [
 run = """
 uv run --python 3.11 --with pytest --with jsonschema --with numpy python -m pytest \
   tests/test_catalog_validation.py tests/test_catalog_v2.py tests/test_dep_candidate.py \
-  tests/test_source_lock.py tests/test_classify_codeql.py tests/test_workflow_filters.py -q
+  tests/test_source_lock.py tests/test_classify_codeql.py \
+  tests/test_build_runtime.py tests/test_workflow_filters.py -q
 """
 
 [tasks.lint-workflows]
