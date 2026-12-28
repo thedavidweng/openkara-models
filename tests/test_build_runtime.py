@@ -463,10 +463,6 @@ class WindowsPatchToolchainTests(unittest.TestCase):
         self.assertIn("-DPatch_EXECUTABLE=C:/msys64/usr/bin/patch.exe", configure_cmd)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class IntelCarryForwardTests(unittest.TestCase):
     def test_carry_forward_rejected_for_non_intel_target(self):
         with mock.patch.object(sys, "argv", [
@@ -513,3 +509,7 @@ class IntelCarryForwardTests(unittest.TestCase):
         }), mock.patch.object(br, "_clone_source", side_effect=br.UpstreamUnavailableError("404")),             redirect_stdout(io.StringIO()):
             with self.assertRaises(br.UpstreamUnavailableError):
                 br.main()
+
+
+if __name__ == "__main__":
+    unittest.main()
