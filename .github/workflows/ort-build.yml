@@ -7,9 +7,17 @@ on:
     paths:
       - .github/workflows/**
       - ort/source-lock.json
+      - ort/smoke/**
+      - catalog/releases/2026-07-25-005.json
       - scripts/archive_utils.py
       - scripts/build_runtime.py
+      - scripts/download_stable_model.py
+      - scripts/native_harness.py
+      - scripts/nuget_package.py
       - scripts/ort_api_version.py
+      - scripts/run_native_smoke.py
+      - scripts/runtime_toolchain.py
+      - scripts/verified_download.py
   workflow_call:
     inputs:
       candidate_lock_artifact:
@@ -40,7 +48,7 @@ jobs:
             echo 'run=true' >> "$GITHUB_OUTPUT"
           else
             files=$(gh api --paginate --jq '.[].filename' "repos/$GITHUB_REPOSITORY/pulls/$PR/files")
-            if grep -Eq '^(.github/workflows/|ort/|scripts/(archive_utils|build_runtime|ort_api_version)\.py)' <<< "$files"; then
+            if grep -Eq '^(.github/workflows/|ort/|scripts/(archive_utils|build_runtime|download_stable_model|native_harness|nuget_package|ort_api_version|run_native_smoke|runtime_toolchain|verified_download)\.py$|catalog/releases/2026-07-25-005\.json$)' <<< "$files"; then
               echo 'run=true' >> "$GITHUB_OUTPUT"
             else
               echo 'run=false' >> "$GITHUB_OUTPUT"
@@ -67,11 +75,13 @@ jobs:
         run: |
           echo "commit=$(python -c 'import json; print(json.load(open("ort/source-lock.json"))["upstream"]["commit_sha"])')" >> "$GITHUB_OUTPUT"
           echo "MACOSX_DEPLOYMENT_TARGET=$(python -c 'import json; print(json.load(open("ort/source-lock.json"))["targets"]["x86_64-apple-darwin"]["deployment_target"])')" >> "$GITHUB_ENV"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: runtime-cache
         with:
-          path: ort/packages
-          key: ort-intel-${{ steps.source.outputs.commit }}-${{ hashFiles('ort/source-lock.json', 'scripts/build_runtime.py', 'scripts/ort_api_version.py') }}
+          path: |
+            ort/packages
+            intel-status.json
+          key: ort-intel-v2-${{ steps.source.outputs.commit }}-${{ hashFiles('ort/source-lock.json', 'scripts/build_runtime.py', 'scripts/ort_api_version.py', 'scripts/archive_utils.py', 'scripts/runtime_toolchain.py', 'scripts/nuget_package.py', 'scripts/verified_download.py') }}
       - name: Build full operator runtime (or carry forward Intel archive if upstream is unavailable)
         if: steps.runtime-cache.outputs.cache-hit != 'true'
         run: python scripts/build_runtime.py --locked --target x86_64-apple-darwin --allow-carry-forward --status-json intel-status.json
@@ -82,8 +92,31 @@ jobs:
         run: |
           archive=$(find ort/packages -name '*x86_64-apple-darwin.tar.gz' -print -quit)
           test -n "$archive"
+          python - "$archive" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import archive_utils
+
+          status_path = Path("intel-status.json")
+          status = json.loads(status_path.read_text())
+          lock = json.loads(Path("ort/source-lock.json").read_text())
+          archive = Path(sys.argv[1])
+          if (status["mode"] != "source-built"
+                  or status["target"] != "x86_64-apple-darwin"
+                  or status["commit_sha"] != lock["upstream"]["commit_sha"]
+                  or status["filename"] != archive.name
+                  or status["byte_size"] != archive.stat().st_size
+                  or status["archive_digest"] != archive_utils.sha256_file(archive)):
+              raise ValueError("cached Intel runtime provenance does not match the source lock or archive")
+          status["build_mode"] = status["mode"]
+          status["mode"] = "cached"
+          status["archive"] = str(archive)
+          status_path.write_text(json.dumps(status, indent=2, sort_keys=True) + "\n")
+          PY
           python -c 'import sys; from pathlib import Path; sys.path.insert(0, "scripts"); import archive_utils as o; o.unpack_runtime_headers(Path(sys.argv[1]), Path("ort/source"))' "$archive"
-          python3 -c 'import json, sys; from pathlib import Path; Path("intel-status.json").write_text(json.dumps({"target": "x86_64-apple-darwin", "mode": "cached", "archive": sys.argv[1]}, indent=2) + "\n")' "$archive"
       - name: Flag carried-forward Intel runtime in workflow summary
         run: |
           if [ -f intel-status.json ]; then
@@ -110,6 +143,61 @@ jobs:
           archive=$(find ort/packages -name '*x86_64-apple-darwin.tar.gz' -print -quit)
           test -n "$archive"
           python scripts/run_native_smoke.py --runtime "$archive" --model models/htdemucs.spectral.onnx --target x86_64-apple-darwin --provider cpu --ort-source ort/source --harness ort/smoke/build/ort_smoke --report smoke-intel.json
+      - name: Check runtime provenance and smoke report
+        id: provenance
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          sys.path.insert(0, "scripts")
+          import archive_utils
+
+          status = json.loads(Path("intel-status.json").read_text())
+          report = json.loads(Path("smoke-intel.json").read_text())
+          lock = json.loads(Path("ort/source-lock.json").read_text())
+          mode = status.get("mode")
+          if mode not in ("source-built", "carried-forward", "cached"):
+              raise ValueError("missing or unknown Intel runtime build mode")
+          if status.get("target") != "x86_64-apple-darwin":
+              raise ValueError("Intel runtime target mismatch")
+          commit = status.get("requested_commit") if mode == "carried-forward" else status.get("commit_sha")
+          if commit != lock["upstream"]["commit_sha"]:
+              raise ValueError("Intel runtime source lock mismatch")
+          if mode == "cached" and status.get("build_mode") != "source-built":
+              raise ValueError("cached Intel runtime lacks source-built provenance")
+          digest = status.get("archive_digest")
+          size = status.get("byte_size")
+          if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest) or type(size) is not int or size <= 0:
+              raise ValueError("invalid Intel runtime archive digest or size")
+          archive = Path(status["archive"])
+          if (archive.name != status.get("filename") or archive.stat().st_size != size
+                  or archive_utils.sha256_file(archive) != digest):
+              raise ValueError("Intel runtime archive does not match its provenance")
+          qualified = report.get("release_qualified")
+          runtime = report.get("runtime_archive", {})
+          if (report.get("schema_version") != "openkara.native-smoke-report/v1"
+                  or report.get("target") != "x86_64-apple-darwin"
+                  or report.get("requested_provider") != "cpu"
+                  or type(qualified) is not bool
+                  or runtime.get("sha256") != digest or runtime.get("size") != size
+                  or report.get("runtime_digest", {}).get("archive_name") != archive.name
+                  or (qualified and report.get("provider_assignment") != "cpu")):
+              raise ValueError("Intel smoke report does not match the runtime or provider")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"source_built={str(mode == 'source-built' and qualified).lower()}\n")
+          PY
+      - name: Cache validated source-built runtime
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.runtime-cache.outputs.cache-hit != 'true' && steps.provenance.outputs.source_built == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ort/packages
+            intel-status.json
+          key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ort-x86_64-apple-darwin
