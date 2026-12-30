@@ -43,11 +43,11 @@ def store_as_half(graph: onnx.GraphProto) -> None:
 
 
 def store_as_full(graph: onnx.GraphProto) -> None:
-    """Undo store_as_half: the quantizer only reads float32 weights."""
-    names = {weight.name for weight in graph.initializer}
+    """Turn weights stored as float16 into float32, which the quantizer needs."""
+    half = {weight.name for weight in graph.initializer if weight.data_type == TensorProto.FLOAT16}
     renamed, nodes = {}, []
     for node in graph.node:
-        if node.op_type == "Cast" and node.input[0] in names:
+        if node.op_type == "Cast" and node.input[0] in half and node.attribute[0].i == TensorProto.FLOAT:
             renamed[node.output[0]] = node.input[0]
         else:
             nodes.append(node)
@@ -116,11 +116,11 @@ def convert_ultrastar(source: Path, output: Path) -> None:
 
     model = onnx.load(source)
     store_as_full(model.graph)
-    full = output.with_suffix(".f32.onnx")
-    onnx.save(model, full)
-    # Full 8-bit weights overflow on x86 CPUs without VNNI, so use 7 bits.
-    quantize_dynamic(full, output, op_types_to_quantize=["MatMul"], per_channel=True, reduce_range=True, weight_type=QuantType.QInt8)
-    full.unlink()
+    with tempfile.TemporaryDirectory() as folder:
+        full = Path(folder) / "full.onnx"
+        onnx.save(model, full)
+        # Full 8-bit weights overflow on x86 CPUs without VNNI, so use 7 bits.
+        quantize_dynamic(full, output, op_types_to_quantize=["MatMul"], per_channel=True, reduce_range=True, weight_type=QuantType.QInt8)
 
 
 def main() -> None:

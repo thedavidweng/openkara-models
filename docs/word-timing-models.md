@@ -13,7 +13,7 @@ The TIFA weights are for non-commercial use only. The converted file keeps that 
 
 ## Interfaces
 
-All tensors are float32.
+All inputs and outputs are float32.
 
 | Model | Inputs | Output |
 | --- | --- | --- |
