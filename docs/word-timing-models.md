@@ -25,7 +25,7 @@ All tensors are float32.
 `scripts/convert_word_timing.py` gives the same bytes on each run in this environment: Python 3.12, `torch` 2.2.2, `onnx` 1.24.0, `onnxruntime` 1.23.2, `onnxslim` 0.1.101, and TIFA at commit `61e1318566eec85551821fbc3176c2b3a54520c9` with its `requirements.txt`. Other versions can give a different file. Then use a new release tag, because the app accepts only the pinned hash.
 
 ```bash
-python scripts/convert_word_timing.py tifa TIFA-1.0.zip TIFA-1.0 path/to/TIFA tifa-1.0.onnx
+python scripts/convert_word_timing.py tifa TIFA-1.0.zip path/to/TIFA tifa-1.0.onnx
 python scripts/convert_word_timing.py ultrastar ctc_lyrics_2026_12_14.onnx ultrastar-ctc-3.onnx
 ```
 

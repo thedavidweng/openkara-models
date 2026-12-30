@@ -7,6 +7,8 @@ import argparse
 import copy
 import hashlib
 import sys
+import tempfile
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -58,7 +60,7 @@ def store_as_full(graph: onnx.GraphProto) -> None:
     graph.node.extend(nodes)
 
 
-def convert_tifa(model_dir: Path, repo: Path, output: Path) -> None:
+def convert_tifa(archive: Path, repo: Path, output: Path) -> None:
     """Export the audio encoder, the phone encoder and their similarity as one graph.
 
     The phone numbers are float32, because OpenKara only passes float32 tensors.
@@ -73,7 +75,10 @@ def convert_tifa(model_dir: Path, repo: Path, output: Path) -> None:
     from modules.backbones.rope import SingleRoPosEmb
     from modules.functional import cross_cosine_similarity
 
-    loaded = load_inference_model(str(model_dir / "model.pt"), scope=ConfigurationScope.FA)
+    with tempfile.TemporaryDirectory() as folder:
+        with zipfile.ZipFile(archive) as files:
+            files.extractall(folder)
+        loaded = load_inference_model(str(Path(folder) / "TIFA-1.0" / "model.pt"), scope=ConfigurationScope.FA)
     model = copy.deepcopy(loaded[0] if isinstance(loaded, tuple) else loaded).cpu().float().eval()
     for module in model.modules():
         if isinstance(module, SingleRoPosEmb):
@@ -123,7 +128,6 @@ def main() -> None:
     models = parser.add_subparsers(dest="model", required=True)
     tifa = models.add_parser("tifa")
     tifa.add_argument("archive", type=Path, help="TIFA-1.0.zip")
-    tifa.add_argument("model_dir", type=Path, help="the TIFA-1.0 folder of the archive")
     tifa.add_argument("repo", type=Path, help="a checkout of openvpi/TIFA")
     ultrastar = models.add_parser("ultrastar")
     ultrastar.add_argument("archive", type=Path, help="ctc_lyrics_2026_12_14.onnx")
@@ -133,7 +137,7 @@ def main() -> None:
     if sha256(args.archive) != SOURCES[args.model]:
         raise SystemExit(f"{args.archive} is not the pinned upstream file")
     if args.model == "tifa":
-        convert_tifa(args.model_dir, args.repo, args.output)
+        convert_tifa(args.archive, args.repo, args.output)
     else:
         convert_ultrastar(args.archive, args.output)
     print(f"{args.output.name}  {args.output.stat().st_size} bytes  sha256 {sha256(args.output)}")
