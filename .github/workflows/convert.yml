@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   detect-model:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 2
     outputs:
       model: ${{ steps.model.outputs.model }}
