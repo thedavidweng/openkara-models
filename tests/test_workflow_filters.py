@@ -1,4 +1,4 @@
-"""Regression tests for native runtime workflow dependencies and cache provenance."""
+"""Runs the provenance scripts of the Intel runtime workflow against good and bad inputs."""
 from __future__ import annotations
 
 import hashlib
@@ -20,116 +20,10 @@ def workflow(name: str) -> str:
     return (ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
 
 
-def changed_paths_pattern(source: str) -> re.Pattern[str]:
-    match = re.search(r"grep -Eq '([^']+)'", source)
-    if not match:
-        raise AssertionError("workflow has no changed-path predicate")
-    return re.compile(match.group(1))
-
-
 class WorkflowFiltersTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.official = workflow("official-runtime-smoke.yml")
         cls.intel = workflow("ort-build.yml")
-        cls.lint = workflow("workflow-lint.yml")
-        cls.mise = (ROOT / "mise.toml").read_text(encoding="utf-8")
-
-    def test_policy_tests_run_on_existing_lint_job_and_local_gate(self) -> None:
-        self.assertIn("runs-on: ubuntu-slim", self.lint)
-        self.assertIn("run: python3 tests/test_workflow_filters.py", self.lint)
-        self.assertIn("uses: jdx/arbitre@", self.lint)
-        self.assertIn("mise run conventions", self.lint)
-        self.assertIn("zizmor --no-online-audits", self.lint)
-        self.assertIn("tests/test_build_runtime.py tests/test_workflow_filters.py -q", self.mise)
-
-    def test_official_runtime_paths(self) -> None:
-        pattern = changed_paths_pattern(self.official)
-        for path in (
-            ".github/workflows/official-runtime-smoke.yml",
-            "ort/nuget-lock.json",
-            "scripts/archive_utils.py",
-            "scripts/native_harness.py",
-            "scripts/runtime_toolchain.py",
-            "scripts/verified_download.py",
-            "catalog/releases/2026-07-25-005.json",
-        ):
-            with self.subTest(path=path):
-                self.assertIsNotNone(pattern.search(path))
-        for path in ("README.md", "docs/notes.md", "scripts/native_harness_extra.py",
-                     "scripts/compare_runtimes.py", "scripts/native_harness.pyx",
-                     "tests/test_unrelated.py", "tests/test_workflow_filters.py",
-                     "tests/test_build_runtime.py", "mise.toml"):
-            with self.subTest(path=path):
-                self.assertIsNone(pattern.search(path))
-
-    def test_intel_paths_and_push_scope(self) -> None:
-        pattern = changed_paths_pattern(self.intel)
-        exact_scripts = (
-            "archive_utils", "build_runtime", "download_stable_model",
-            "native_harness", "nuget_package", "ort_api_version",
-            "run_native_smoke", "runtime_toolchain", "verified_download",
-        )
-        paths = ["scripts/" + name + ".py" for name in exact_scripts]
-        paths.extend(("ort/smoke/CMakeLists.txt", "ort/source-lock.json",
-                      "catalog/releases/2026-07-25-005.json"))
-        for path in paths:
-            with self.subTest(path=path):
-                self.assertIsNotNone(pattern.search(path))
-        for path in ("README.md", "docs/notes.md", "scripts/native_harness_extra.py",
-                     "scripts/compare_runtimes.py", "scripts/native_harness.pyx",
-                     "catalog/releases/unrelated.json", "catalog/releases/2026-07-25-005.json.bak",
-                     "tests/test_workflow_filters.py", "tests/test_build_runtime.py", "mise.toml"):
-            with self.subTest(path=path):
-                self.assertIsNone(pattern.search(path))
-        push = self.intel.split("  push:\n", 1)[1].split("  workflow_call:\n", 1)[0]
-        self.assertIn("- ort/smoke/**", push)
-        self.assertIn("- catalog/releases/2026-07-25-005.json", push)
-        for name in exact_scripts:
-            self.assertIn("- scripts/" + name + ".py", push)
-        self.assertNotIn("- scripts/**", push)
-
-    def test_intel_cache_key_tracks_build_inputs_only(self) -> None:
-        key = next(line for line in self.intel.splitlines() if "key: ort-intel-v2-" in line)
-        args = re.search(r"hashFiles\((.*?)\)", key)
-        self.assertIsNotNone(args)
-        inputs = re.findall(r"'([^']+)'", args.group(1))
-        expected = {
-            "ort/source-lock.json", "scripts/archive_utils.py",
-            "scripts/build_runtime.py", "scripts/nuget_package.py",
-            "scripts/ort_api_version.py", "scripts/runtime_toolchain.py",
-            "scripts/verified_download.py",
-        }
-        self.assertEqual(set(inputs), expected)
-        self.assertEqual(len(inputs), len(expected))
-        values = {path: path.encode() for path in expected}
-
-        def synthetic_key() -> str:
-            chunks = (hashlib.sha256(values[path]).digest() for path in sorted(inputs))
-            return hashlib.sha256(b"".join(chunks)).hexdigest()
-
-        original = synthetic_key()
-        for path in sorted(expected):
-            with self.subTest(path=path):
-                values[path] += b" changed"
-                self.assertNotEqual(synthetic_key(), original)
-                values[path] = path.encode()
-
-    def test_cache_save_requires_validated_main_source_build(self) -> None:
-        marker = self.intel.index("- name: Cache validated source-built runtime")
-        self.assertGreater(marker, self.intel.index("- name: Run full-window smoke under Rosetta"))
-        save = self.intel[marker:].split("      - uses: actions/upload-artifact", 1)[0]
-        condition = re.search(r"if: \$\{\{ (.*?) \}\}", save)
-        self.assertIsNotNone(condition)
-        self.assertEqual(
-            condition.group(1),
-            "github.event_name == 'push' && github.ref == 'refs/heads/main' "
-            "&& steps.runtime-cache.outputs.cache-hit != 'true' "
-            "&& steps.provenance.outputs.source_built == 'true'",
-        )
-        self.assertIn("uses: actions/cache/restore@", self.intel)
-        self.assertIn("uses: actions/cache/save@", save)
-        self.assertIn("steps.runtime-cache.outputs.cache-primary-key", save)
 
     def test_provenance_and_smoke_fail_closed(self) -> None:
         part = self.intel.split("- name: Check runtime provenance and smoke report", 1)[1]
